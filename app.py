@@ -13,21 +13,15 @@ import json
 import os
 import re
 import shutil
-import tempfile
 import threading
 import time
 import uuid
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 
 from flask import Flask, jsonify, request, send_file, abort, Response
-from werkzeug.middleware.proxy_fix import ProxyFix
 import yt_dlp
 
 app = Flask(__name__)
-# Render sits in front of us: trust X-Forwarded-Proto/Host so canonical,
-# sitemap and Open Graph URLs come out as https://<your-host>/, not http.
-app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1, x_for=1)
 DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 INDEX_FILE = os.path.join(DOWNLOAD_DIR, "index.json")
@@ -42,17 +36,6 @@ ALLOWED_HOSTS = (
 )
 # Optional: path to a cookies.txt (needed for some private/age-gated/Instagram items)
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
-# Cloud hosts have no file system you control: paste the cookies.txt CONTENT
-# into a COOKIES_TXT environment variable (e.g. in Render's dashboard) instead.
-COOKIES_TXT = os.environ.get("COOKIES_TXT", "")
-if not COOKIES_FILE and COOKIES_TXT.strip():
-    try:
-        _cookie_path = os.path.join(tempfile.gettempdir(), "reeldrop_cookies.txt")
-        with open(_cookie_path, "w", encoding="utf-8") as _cf:
-            _cf.write(COOKIES_TXT)
-        COOKIES_FILE = _cookie_path
-    except OSError:
-        pass
 
 jobs = {}  # job_id -> dict(status, percent, filename, error, title)
 
@@ -88,18 +71,7 @@ def safe_collection(name) -> str:
 
 
 def base_opts():
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        # keep download progress out of the server console/logs
-        "noprogress": True,
-        # never hang forever on a slow/blocked connection (pin.it used to stall)
-        "socket_timeout": 20,
-        # photo posts (Instagram slides, image pins) have no *video* formats;
-        # keep their metadata instead of aborting the whole extraction
-        "ignore_no_formats_error": True,
-    }
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         opts["cookiefile"] = COOKIES_FILE
     return opts
@@ -142,112 +114,7 @@ def dir_stats(path: str):
 
 def clean_err(e):
     msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
-    msg = msg.replace("ERROR: ", "")[:300]
-    low = msg.lower()
-    if "not a bot" in low or "sign in to confirm" in low:
-        return ("YouTube asked to confirm you're not a bot. Wait a minute and try "
-                "again — if it keeps happening, add your cookies (see Settings).")
-    if "no video formats found" in low or "requested format is not available" in low:
-        return ("No video in this post — it looks like photos. "
-                "Choose the Pins format to save it.")
-    return msg
-
-
-# ------------------------------------------------------------------ extraction
-_BOT_RE = re.compile(r"not a bot|sign in to confirm", re.I)
-# player clients that still work when YouTube bot-checks the server's IP
-_YT_CLIENTS = ("android", "tv", "web_safari", "ios")
-IMG_EXTS = ("png", "jpg", "jpeg", "webp", "gif")
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-
-
-def extract(url, opts, download=False):
-    """yt-dlp extract_info, retrying other YouTube clients on bot checks."""
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=download)
-    except Exception as e:
-        if platform_of(url) != "youtube" or not _BOT_RE.search(str(e)):
-            raise
-        first = e
-        for client in _YT_CLIENTS:
-            opts2 = dict(opts)
-            opts2["extractor_args"] = {"youtube": {"player_client": [client]}}
-            try:
-                with yt_dlp.YoutubeDL(opts2) as ydl:
-                    return ydl.extract_info(url, download=download)
-            except Exception as e2:
-                if not _BOT_RE.search(str(e2)):
-                    raise  # a different problem - surface it instead
-        raise first
-
-
-def entries_of(d):
-    """Flatten a result into a list of entry dicts (carousels are playlists)."""
-    if not isinstance(d, dict):
-        return []
-    if d.get("_type") == "playlist":
-        return [e for e in (d.get("entries") or []) if isinstance(e, dict)]
-    return [d]
-
-
-def thumbs_of(e):
-    return [t for t in (e.get("thumbnails") or []) if t.get("url")]
-
-
-def pick_thumb(e):
-    ts = thumbs_of(e)
-    if ts:
-        best = max(ts, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
-        return best.get("url")
-    return e.get("thumbnail")
-
-
-def image_format_of(e):
-    """Largest still image of a photo entry, expressed as a yt-dlp format."""
-    ts = thumbs_of(e)
-    if not ts:
-        return []
-
-    def score(t):
-        url = (t.get("url") or "").lower()
-        area = (t.get("width") or 0) * (t.get("height") or 0)
-        if "originals" in url:  # Pinterest full-size path
-            return 10 ** 12 + area
-        m = re.search(r"[?&]stp=([^&]*)", url)  # Instagram CDN transforms
-        if m:
-            stp = m.group(1)
-            cropped = stp.startswith("c")  # c0.80.640.640a = carousel crop
-            sm = re.search(r"[sp](\d{2,4})x(\d{2,4})", stp)
-            if sm:
-                area += int(sm.group(1)) * int(sm.group(2))
-            elif not cropped:  # no size cap = full-resolution image
-                area += 10 ** 10
-            if cropped:  # never pick a cropped variant over a clean one
-                area -= 10 ** 9
-            return area
-        m2 = re.search(r"/(\d{2,4})x/", url)  # Pinterest size folders
-        if m2:
-            area += int(m2.group(1)) ** 2
-        return area
-
-    best = max(ts, key=score)
-    url = best["url"]
-    ext = "jpg"
-    m = re.search(r"\.([A-Za-z]{3,4})(?:[?#]|$)", url.split("?")[0])
-    if m and m.group(1).lower() in IMG_EXTS:
-        ext = "jpg" if m.group(1).lower() == "jpeg" else m.group(1).lower()
-    return [{
-        "format_id": "image",
-        "url": url,
-        "ext": ext,
-        "width": best.get("width"),
-        "height": best.get("height"),
-        "vcodec": "none",
-        "acodec": "none",
-        "quality": -1,
-    }]
+    return msg.replace("ERROR: ", "")[:300]
 
 
 # ---------------------------------------------------------------------- api
@@ -257,61 +124,30 @@ def info():
     if not allowed(url):
         return jsonify(error="Please paste a YouTube, Instagram or Pinterest link."), 400
     try:
-        d = extract(url, base_opts())
+        with yt_dlp.YoutubeDL(base_opts()) as ydl:
+            d = ydl.extract_info(url, download=False)
+        heights = sorted({f["height"] for f in d.get("formats", []) if f.get("height")}, reverse=True)
+        sizes, audio_size = {}, 0
+        for f in d.get("formats") or []:
+            sz = f.get("filesize") or f.get("filesize_approx") or 0
+            if not sz:
+                continue
+            if f.get("height"):
+                sizes[f["height"]] = max(sizes.get(f["height"], 0), sz)
+            if f.get("vcodec") in (None, "none"):
+                audio_size = max(audio_size, sz)
+        return jsonify(
+            title=d.get("title") or "Untitled",
+            thumbnail=d.get("thumbnail"),
+            uploader=d.get("uploader"),
+            duration=d.get("duration"),
+            heights=heights,
+            sizes={str(k): v for k, v in sizes.items()},
+            audio_size=audio_size,
+            platform=platform_of(url),
+        )
     except Exception as e:
         return jsonify(error=clean_err(e)), 400
-
-    entries = entries_of(d)
-    video_entries = [e for e in entries if e.get("formats")]
-    photo_entries = [e for e in entries if not e.get("formats") and thumbs_of(e)]
-
-    # what can actually be saved from this link?
-    modes = []
-    if video_entries:
-        modes = ["video", "audio"]
-    if photo_entries:
-        modes.append("image")
-    if not modes:
-        return jsonify(error="Couldn't read that link — no video or images found."), 400
-
-    heights, sizes, audio_size = set(), {}, 0
-    for e in video_entries:
-        for f in e.get("formats") or []:
-            sz = f.get("filesize") or f.get("filesize_approx") or 0
-            if f.get("height"):
-                heights.add(f["height"])
-                if sz:
-                    sizes[f["height"]] = max(sizes.get(f["height"], 0), sz)
-            elif sz and f.get("vcodec") in (None, "none"):
-                audio_size = max(audio_size, sz)
-
-    def first(key):
-        if d.get(key):
-            return d.get(key)
-        for e in entries:
-            if e.get(key):
-                return e.get(key)
-        return None
-
-    duration = d.get("duration")
-    if not duration and len(entries) > 1:
-        ds = [e.get("duration") for e in entries if e.get("duration")]
-        duration = sum(ds) if ds else None
-    thumb = d.get("thumbnail") or next(
-        (t for t in (pick_thumb(e) for e in entries) if t), None)
-
-    return jsonify(
-        title=first("title") or "Untitled",
-        thumbnail=thumb,
-        uploader=first("uploader") or first("channel"),
-        duration=duration,
-        heights=sorted(heights, reverse=True),
-        sizes={str(k): v for k, v in sizes.items()},
-        audio_size=audio_size,
-        platform=platform_of(url),
-        modes=modes,
-        image_count=len(photo_entries),
-    )
 
 
 def run_job(job_id, url, mode, height, collection=""):
@@ -344,9 +180,6 @@ def run_job(job_id, url, mode, height, collection=""):
         opts["postprocessors"] = [{
             "key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192",
         }]
-    elif mode == "image":
-        # not used for downloading - images are fetched directly below
-        opts["format"] = "best"
     else:
         h = f"[height<={height}]" if height else ""
         opts["format"] = f"bestvideo{h}+bestaudio/best{h}/best"
@@ -354,123 +187,32 @@ def run_job(job_id, url, mode, height, collection=""):
 
     try:
         job["status"] = "downloading"
-        # Phase 1: metadata only, so photo entries can be shaped for this mode
-        d = extract(url, opts)
-        entries = entries_of(d)
-        photos = [e for e in entries if not e.get("formats")]
-        photo_files = set()  # files already indexed by save_photos
-
-        def save_photos(pool, start=0, span=100):
-            """Pull still images straight from their CDN URLs - yt-dlp's
-            video format selector refuses image-only entries, so bypass it."""
-            imgs = []
-            for e in pool:
-                fmts = image_format_of(e)
-                if fmts:
-                    imgs.append((e, fmts[0]))
-            if not imgs:
-                return 0
-            base = job.get("title") or d.get("title") or next(
-                (e.get("title") for e in entries if e.get("title")), None)
-            total = len(imgs)
-            for i, (e, fmt) in enumerate(imgs):
-                label = ((e.get("title") if total > 1 else None) or base or "image")
-                name = (re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(label))[:80]
-                        .strip(" .") or "image")
-                eid = str(e.get("id") or i + 1)
-                ext = fmt.get("ext") or "jpg"
-                fn = f"{name} [{eid}].{ext}"
-                path = os.path.join(out_dir, fn)
-                req = Request(fmt["url"], headers={"User-Agent": UA, "Referer": url})
-                with urlopen(req, timeout=60) as resp, open(path, "wb") as fh:
-                    shutil.copyfileobj(resp, fh)
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
-                    size = 0
-                if i == 0 and not job.get("filename"):
-                    job["filename"] = fn
-                photo_files.add(fn)
-                # never rewind the bar if the video pass already hit 100%
-                job["percent"] = max(int(job.get("percent") or 0),
-                                     int(start + (i + 1) * span / total))
-                index_add({
-                    "job_id": job_id,
-                    "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
-                    "title": label,
-                    "url": url,
-                    "platform": platform_of(url),
-                    "mode": "image",
-                    "height": None,
-                    "collection": collection or "Unsorted",
-                    "size": size,
-                    "thumb": pick_thumb(e) or d.get("thumbnail"),
-                    "ts": int(time.time()),
-                })
-            return total
-
-        if mode == "image":
-            # photo slides (or video posters when the post has no photos)
-            got = save_photos(photos or entries)
-            if not got:
-                raise RuntimeError("No images found in this post.")
-            job["status"] = "done"
-            return
-        # video/audio: save the clip, then any photo slides in the same job
-        with_video = [e for e in entries if e.get("formats")]
-        if d.get("_type") == "playlist":
-            d["entries"] = with_video
-        if not with_video:
-            if photos:
-                got = save_photos(photos)
-                job["status"] = "done"
-                return
-            raise RuntimeError(
-                "This post has photos only — choose the Pins format to save it.")
-        # Phase 2: download what we shaped
         with yt_dlp.YoutubeDL(opts) as ydl:
-            d = ydl.process_ie_result(d, download=True)
-        job["title"] = d.get("title") or (entries[0].get("title") if entries else None)
-
-        # Phase 3: a mixed carousel also has photo slides - save those too
-        if photos and mode in ("video", "audio"):
-            save_photos(photos, start=80, span=20)
-
-        files = [f for f in os.listdir(out_dir)
-                 if not f.endswith((".part", ".ytdl")) and f not in photo_files]
+            d = ydl.extract_info(url, download=True)
+            job["title"] = d.get("title")
+        files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
         if not files:
-            if photo_files:          # photos-only post saved above
-                job["status"] = "done"
-                return
             raise RuntimeError("Nothing was downloaded.")
         job["filename"] = files[0]
         job["status"] = "done"
-        thumb = d.get("thumbnail") or next(
-            (t for t in (pick_thumb(e) for e in entries) if t), None)
-        # a carousel/pin set can produce several files - index every one
-        for i, fn in enumerate(files):
-            if fn in photo_files:    # already indexed by save_photos
-                continue
-            path = os.path.join(out_dir, fn)
-            try:
-                size = os.path.getsize(path)
-            except OSError:
-                size = 0
-            ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
-            rec_mode = "image" if ext in IMG_EXTS else mode
-            index_add({
-                "job_id": job_id,
-                "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
-                "title": (job.get("title") or fn) if i == 0 else None,
-                "url": url,
-                "platform": platform_of(url),
-                "mode": rec_mode,
-                "height": height if rec_mode == "video" else None,
-                "collection": collection or "Unsorted",
-                "size": size,
-                "thumb": thumb,
-                "ts": int(time.time()),
-            })
+        path = os.path.join(out_dir, files[0])
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        index_add({
+            "job_id": job_id,
+            "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+            "title": job.get("title") or files[0],
+            "url": url,
+            "platform": platform_of(url),
+            "mode": mode,
+            "height": height,
+            "collection": collection or "Unsorted",
+            "size": size,
+            "thumb": (d or {}).get("thumbnail"),
+            "ts": int(time.time()),
+        })
     except Exception as e:
         job["status"] = "error"
         job["error"] = clean_err(e)
@@ -485,7 +227,7 @@ def download():
     collection = safe_collection(data.get("collection"))
     if not allowed(url):
         return jsonify(error="Unsupported link."), 400
-    if mode not in ("video", "audio", "image"):
+    if mode not in ("video", "audio"):
         return jsonify(error="Bad mode."), 400
     try:
         height = int(height) if height else None
@@ -558,10 +300,7 @@ def library():
                 "size": size,
                 "ext": ext,
                 "platform": rec.get("platform") or "",
-                "mode": rec.get("mode") or (
-                    "image" if ext in ("png", "jpg", "jpeg", "webp", "gif")
-                    else "audio" if ext in ("mp3", "m4a", "aac", "opus", "wav")
-                    else "video"),
+                "mode": rec.get("mode") or ("audio" if ext in ("mp3", "m4a", "aac", "opus", "wav") else "video"),
                 "height": rec.get("height"),
                 "collection": rec.get("collection") or "Unsorted",
                 "thumb": rec.get("thumb"),
@@ -668,46 +407,9 @@ PAGE_LANDING = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%23FFD21F'/%3E%3Cpath d='M13 11h22l-11 19z' fill='%23FF4F7B' stroke='%23111111' stroke-width='3' stroke-linejoin='round'/%3E%3Crect x='13' y='35' width='22' height='4' rx='2' fill='%23111111'/%3E%3C/svg%3E">
-<title>Reeldrop — Free YouTube, Instagram & Pinterest Video Downloader (MP4, MP3, JPG)</title>
-<meta name="description" content="Free online video downloader for YouTube, Instagram and Pinterest. Save videos as MP4 up to 1080p, convert to MP3 audio, or grab photo pins as JPG. No ads, no sign-up, instant downloads.">
-<meta name="keywords" content="youtube video downloader, instagram reel downloader, pinterest video downloader, download video, video to mp3, mp3 converter, mp4 downloader, download youtube video, download instagram reel, download pinterest pin, reels downloader, online video downloader, free video downloader, yt to mp3, download video online, photo downloader, save video to phone, video downloader no ads, convert video to audio, hq video download">
-<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
-<meta name="author" content="Reeldrop">
-<meta name="theme-color" content="#FFD21F">
-<link rel="canonical" href="{{BASE}}/">
-<link rel="alternate" hreflang="en" href="{{BASE}}/">
-<link rel="alternate" hreflang="x-default" href="{{BASE}}/">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="Reeldrop">
-<meta property="og:title" content="Free YouTube, Instagram & Pinterest Video Downloader">
-<meta property="og:description" content="Paste a link. Save the clip. Download videos as MP4, audio as MP3 and photo pins as JPG — free, fast and without ads.">
-<meta property="og:url" content="{{BASE}}/">
-<meta property="og:image" content="{{BASE}}/og-image.png">
-<meta property="og:locale" content="en_US">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Free YouTube, Instagram & Pinterest Video Downloader">
-<meta name="twitter:description" content="Paste a link. Save the clip. MP4, MP3 and JPG downloads — free, fast and without ads.">
-<meta name="twitter:image" content="{{BASE}}/og-image.png">
+<title>Reeldrop — Paste a link. Save the clip.</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
-<script type="application/ld+json">
-{"@context":"https://schema.org","@type":"WebApplication","name":"Reeldrop",
-"url":"{{BASE}}/","applicationCategory":"MultimediaApplication","operatingSystem":"Any (web browser)",
-"description":"Free online video downloader for YouTube, Instagram and Pinterest. Save videos as MP4, convert to MP3 audio, and download photo pins as JPG.",
-"browserRequirements":"Requires JavaScript","inLanguage":"en",
-"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},
-"featureList":"MP4 video download up to 1080p | MP3 audio conversion | JPG photo and pin download | Built-in media library",
-"availableLanguage":"en"}
-</script>
-<script type="application/ld+json">
-{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[
-{"@type":"Question","name":"How do I download a YouTube video online?","acceptedAnswer":{"@type":"Answer","text":"Paste the YouTube link into Reeldrop, press Fetch, choose Video MP4 and the quality you want, then press Download. The file saves straight to your device — no sign-up and no ads."}},
-{"@type":"Question","name":"Can I convert a video to MP3?","acceptedAnswer":{"@type":"Answer","text":"Yes. Pick Audio MP3 in Reeldrop and the audio is extracted and converted for you. You see the approximate file size before you start."}},
-{"@type":"Question","name":"Does Reeldrop download Instagram reels?","acceptedAnswer":{"@type":"Answer","text":"Yes. Paste an Instagram reel, post or carousel link. Carousels save their video and photo slides together, and photo-only posts save as JPG."}},
-{"@type":"Question","name":"Can I download Pinterest pins and videos?","acceptedAnswer":{"@type":"Answer","text":"Yes. Paste any Pinterest or pin.it link. Pinterest links open with the Pins JPG format pre-selected so still images download at full size, and video pins download as MP4."}},
-{"@type":"Question","name":"Is this video downloader free?","acceptedAnswer":{"@type":"Answer","text":"Yes. Reeldrop is free to use with no ads, no watermarks and no account. You pick the format and quality yourself."}},
-{"@type":"Question","name":"What formats and quality can I download?","acceptedAnswer":{"@type":"Answer","text":"Video saves as MP4 up to 1080p, audio saves as MP3 at 192kbps, and photos and pins save as JPG. You choose the quality after you fetch the link."}}]}
-</script>
 <style>
 :root{--paper:#FFFDF8;--ink:#111111;--sun:#FFD21F;--pink:#FF4F7B;--violet:#9B87FF;--green:#3CC73C;
 --line:3px solid var(--ink);--sh:4px 4px 0 var(--ink)}
@@ -731,7 +433,7 @@ font-family:inherit;color:inherit;transition:transform .06s}
 .btn.pink{background:var(--pink);color:#fff}
 /* hero */
 .hero{background:var(--sun);border-bottom:var(--line);position:relative;overflow:hidden}
-.hgrid{position:relative;display:grid;grid-template-columns:1fr;gap:44px;align-items:center;padding:52px 0 60px;max-width:760px}
+.hgrid{position:relative;display:grid;grid-template-columns:1.15fr .85fr;gap:44px;align-items:center;padding:52px 0 60px}
 .badge{display:inline-block;background:#fff;border:var(--line);border-radius:999px;padding:7px 16px;font-weight:700;font-size:13px;box-shadow:3px 3px 0 var(--ink)}
 h1{font-size:clamp(40px,6.5vw,84px);line-height:1.02;margin:22px 0 14px}
 .lead{font-size:17px;font-weight:500;max-width:520px;margin:0 0 26px}
@@ -745,9 +447,19 @@ h1{font-size:clamp(40px,6.5vw,84px);line-height:1.02;margin:22px 0 14px}
 .tnote{font-size:13px;font-weight:500;color:#555}
 .msg{margin-top:10px;font-size:14px;font-weight:600;min-height:18px}
 .msg.err{color:#D81B4F}
-/* github */
-.gh{padding:9px 11px;display:inline-flex}
-.gh svg{width:20px;height:20px;fill:var(--ink);display:block}
+/* mockup */
+.mock{background:#fff;border:var(--line);border-radius:18px;box-shadow:7px 7px 0 var(--ink);padding:14px;transform:rotate(1.2deg);max-width:400px;justify-self:end}
+.mockmedia{position:relative;background:var(--violet);border:var(--line);border-radius:12px;height:190px;overflow:hidden}
+.mockmedia .pc{position:absolute;left:-50px;bottom:-70px;width:190px;height:190px;border-radius:50%;background:var(--pink)}
+.mockmedia .ys{position:absolute;right:22px;top:24px;width:92px;height:92px;border:var(--line);border-radius:18px;background:var(--sun);transform:rotate(8deg)}
+.mockmedia .play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:56px;height:56px;border-radius:50%;background:#fff;border:var(--line);display:grid;place-items:center;font-size:20px}
+.mockmedia .dur{position:absolute;right:12px;bottom:12px;background:var(--ink);color:#fff;font-size:12px;font-weight:700;padding:3px 9px;border-radius:7px}
+.mock h3{margin:12px 0 2px;font-size:16px}
+.mock .mm{font-size:13px;color:#555;margin:0 0 10px}
+.mock .qrow{display:flex;gap:8px;margin-bottom:12px}
+.mock .q{border:var(--line);border-radius:999px;font-size:12px;font-weight:700;padding:4px 11px;background:#fff}
+.mock .q.on{background:var(--sun)}
+.mock .dl{display:flex;align-items:center;justify-content:center;gap:8px;background:var(--green);border:var(--line);border-radius:12px;padding:11px;font-weight:700;font-size:14px;box-shadow:3px 3px 0 var(--ink)}
 /* strip */
 .strip{background:var(--ink);color:#fff}
 .strip .wrap{display:flex;flex-wrap:wrap;gap:10px 34px;justify-content:space-between;padding:16px 20px;font-weight:700;font-size:clamp(15px,2vw,24px)}
@@ -781,7 +493,7 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
 .flinks a{text-decoration:none}.flinks a:hover{text-decoration:underline}
 .ftag{font-size:14px;margin-top:12px;color:#c9cdd6}
 .fnote{font-size:12.5px;color:#8b93a3;margin-top:26px}
-@media(max-width:880px){.hgrid{gap:30px}
+@media(max-width:880px){.hgrid{grid-template-columns:1fr;gap:30px}.mock{justify-self:start;transform:none}
 .steps,.feats,.right{grid-template-columns:1fr}nav a:not(.btn){display:none}}
 </style></head><body>
 
@@ -796,10 +508,7 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
     Reeldrop
   </div>
   <nav>
-    <a href="#how">How it works</a><a href="#features">Features</a><a href="#faq">FAQ</a><a href="#right">Use it right</a>
-    <a class="btn gh" href="https://github.com/Yuragi-z" target="_blank" rel="noopener" aria-label="GitHub">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-    </a>
+    <a href="#how">How it works</a><a href="#features">Features</a><a href="#right">Use it right</a>
     <a class="btn" href="/library">Open library</a>
   </nav>
 </div></header>
@@ -808,23 +517,30 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
   <div>
     <span class="badge">YouTube · Instagram · Pinterest</span>
     <h1>Paste a link.<br>Save the clip.</h1>
-    <p class="lead">A free video downloader for YouTube, Instagram and Pinterest — pull reels, videos and audio into your own library as MP4, MP3 or JPG, in the quality you choose, with no editing tricks and no clutter.</p>
+    <p class="lead">Pull reels, videos and audio into your own library, in the quality you choose, with no editing tricks and no clutter.</p>
     <div class="fetchcard">
       <div class="frow">
         <input id="lurl" type="text" placeholder="Paste a video, reel or pin link…" autofocus>
         <button class="btn pink" id="lgo">Fetch</button>
       </div>
       <div class="fmeta">
-        <span class="tchip y">Video MP4</span><span class="tchip">Audio MP3</span><span class="tchip">Pins JPG</span>
+        <span class="tchip y">Video MP4</span><span class="tchip">Audio MP3</span>
         <span class="tnote">Pick quality after you fetch</span>
       </div>
       <div class="msg" id="lmsg"></div>
     </div>
   </div>
+  <div class="mock">
+    <div class="mockmedia"><div class="pc"></div><div class="ys"></div><div class="play">▶</div><div class="dur">0:34</div></div>
+    <h3>Desk loop 03: slow paper shadows</h3>
+    <p class="mm">Instagram Reel · 1080 x 1920</p>
+    <div class="qrow"><span class="q on">1080p</span><span class="q">720p</span><span class="q">480p</span></div>
+    <div class="dl">⬇ Download · about 42 MB</div>
+  </div>
 </div></div>
 
 <div class="strip"><div class="wrap">
-  <span>Video MP4</span><span>Audio MP3</span><span>Up to 1080p</span><span>Pins</span><span>Reels, videos, pins</span>
+  <span>Video MP4</span><span>Audio MP3</span><span>Up to 1080p</span><span>Frames</span><span>Reels, videos, pins</span>
 </div></div>
 
 <section class="pad" id="how"><div class="wrap">
@@ -835,7 +551,7 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
     <div class="step"><div class="stepn p">2</div><h3>Pick</h3>
       <p>Choose video or audio, then the quality that suits the job. File size is shown before you commit.</p></div>
     <div class="step"><div class="stepn v">3</div><h3>Save</h3>
-      <p>Your file lands in Videos, Audios or Pins, ready to drag into your timeline or reference board.</p></div>
+      <p>Your file lands in Videos, Audios or Frames, ready to drag into your timeline or reference board.</p></div>
   </div>
 </div></section>
 
@@ -846,37 +562,10 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
       <p>From 480p drafts to 1080p masters. Video and sound are joined into one MP4 for you.</p></div></div>
     <div class="feat ye"><div class="ic">🎵</div><div><h3>Audio on its own</h3>
       <p>Need just the sound? Save a clean MP3 for timing, mood boards or rough cuts.</p></div></div>
-    <div class="feat gr"><div class="ic">📁</div><div><h3>Videos, audios, pins</h3>
-      <p>Everything sorts itself into Videos, Audios or Pins the moment it finishes saving.</p></div></div>
+    <div class="feat gr"><div class="ic">📁</div><div><h3>Videos, audios, frames</h3>
+      <p>Everything sorts itself into Videos, Audios or Frames the moment it finishes saving.</p></div></div>
     <div class="feat pk"><div class="ic">⇄</div><div><h3>A queue that keeps going</h3>
       <p>Line up several links. Progress, speed and what comes next stay visible the whole time.</p></div></div>
-  </div>
-</div></section>
-
-<style>
-.faq{display:grid;gap:14px;margin-top:26px}
-.faq details{background:#fff;border:var(--line);border-radius:16px;box-shadow:var(--sh);padding:15px 20px}
-.faq summary{font-weight:700;cursor:pointer;font-size:17px;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:12px}
-.faq summary::-webkit-details-marker{display:none}
-.faq summary::after{content:'+';font-size:26px;font-weight:700;line-height:1}
-.faq details[open] summary::after{content:'\2013'}
-.faq p{margin:11px 0 2px;color:#3f3f46;font-size:15.5px}
-</style>
-<section class="pad" id="faq" style="padding-top:0"><div class="wrap">
-  <h2>Questions people ask about video downloaders.</h2>
-  <div class="faq">
-    <details><summary>How do I download a YouTube video online?</summary>
-      <p>Paste the YouTube link into Reeldrop, press Fetch, choose Video MP4 and the quality you want, then press Download. The file saves straight to your device — no sign-up and no ads.</p></details>
-    <details><summary>Can I convert a video to MP3?</summary>
-      <p>Yes. Pick Audio MP3 in Reeldrop and the audio is extracted and converted for you. You see the approximate file size before you start.</p></details>
-    <details><summary>Does Reeldrop download Instagram reels?</summary>
-      <p>Yes. Paste an Instagram reel, post or carousel link. Carousels save their video and photo slides together, and photo-only posts save as JPG.</p></details>
-    <details><summary>Can I download Pinterest pins and videos?</summary>
-      <p>Yes. Paste any Pinterest or pin.it link. Pinterest links open with the Pins JPG format pre-selected so still images download at full size, and video pins download as MP4.</p></details>
-    <details><summary>Is this video downloader free?</summary>
-      <p>Yes. Reeldrop is free to use with no ads, no watermarks and no account. You pick the format and quality yourself.</p></details>
-    <details><summary>What formats and quality can I download?</summary>
-      <p>Video saves as MP4 up to 1080p, audio saves as MP3 at 192kbps, and photos and pins save as JPG. You choose the quality after you fetch the link.</p></details>
   </div>
 </div></section>
 
@@ -910,10 +599,7 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
       <p class="ftag">Paste a link. Pick a format. Save the clip.</p>
     </div>
     <div class="flinks">
-      <a href="#how">How it works</a><a href="#features">Features</a><a href="#faq">FAQ</a><a href="#right">Use it right</a><a href="/library">Library</a>
-      <a class="btn gh" href="https://github.com/Yuragi-z" target="_blank" rel="noopener" aria-label="GitHub">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-      </a>
+      <a href="#how">How it works</a><a href="#features">Features</a><a href="#right">Use it right</a><a href="/library">Library</a>
     </div>
   </div>
   <p class="fnote">Not affiliated with YouTube, Instagram or Pinterest.</p>
@@ -921,11 +607,8 @@ footer{background:var(--ink);color:#fff;padding:44px 0 50px;margin-top:64px}
 
 <script>
 const $=i=>document.getElementById(i);
-async function post(u,b){const c=new AbortController();const t=setTimeout(()=>c.abort(),45000);
-try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b),signal:c.signal});
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
 const j=await r.json();if(!r.ok)throw new Error(j.error||'Something went wrong');return j}
-catch(e){if(e.name==='AbortError')throw new Error('This is taking too long — the site may be blocking us. Try again in a minute, or add cookies in Settings.');throw e}
-finally{clearTimeout(t)}}
 async function doFetch(){const url=$('lurl').value.trim();const m=$('lmsg');m.className='msg';m.textContent='Fetching…';$('lgo').disabled=true;
 try{const info=await post('/api/info',{url});
 sessionStorage.setItem('rs_pending',JSON.stringify({url,info}));location.href='/library';return}
@@ -939,11 +622,7 @@ PAGE_APP = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%23FFD21F'/%3E%3Cpath d='M13 11h22l-11 19z' fill='%23FF4F7B' stroke='%23111111' stroke-width='3' stroke-linejoin='round'/%3E%3Crect x='13' y='35' width='22' height='4' rx='2' fill='%23111111'/%3E%3C/svg%3E">
-<title>Reeldrop — Paste a Link, Save the Clip (Video Downloader App)</title>
-<meta name="description" content="The Reeldrop downloader app for phones. Paste a YouTube, Instagram or Pinterest link, pick MP4 video, MP3 audio or JPG pins, and save the file straight to your phone.">
-<meta name="robots" content="noindex, follow">
-<meta name="theme-color" content="#FFD21F">
-<link rel="canonical" href="{{BASE}}/">
+<title>Reeldrop</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -1110,8 +789,6 @@ box-shadow:var(--sh);outline:none}
 .fchip{background:#fff;border:var(--line);border-radius:999px;padding:8px 16px;font-weight:700;font-size:13.5px;
 cursor:pointer;box-shadow:2px 2px 0 var(--ink);color:var(--ink)}
 .fchip.on{background:var(--ink);color:#fff}
-.sortsel{margin-left:auto;background:#fff;border:var(--line);border-radius:999px;padding:8px 14px;font:700 13.5px "Space Grotesk",sans-serif;
-  color:var(--ink);cursor:pointer;box-shadow:2px 2px 0 var(--ink)}
 .litem{display:flex;gap:13px;align-items:center;padding:13px 14px;margin-top:14px;position:relative;text-decoration:none}
 .lthumb{width:54px;height:54px;border:var(--line);border-radius:11px;flex:0 0 54px;display:grid;place-items:center;
 color:#fff;position:relative;overflow:hidden}
@@ -1178,10 +855,9 @@ background:var(--green);color:var(--ink)}
 <section class="screen active" id="s-home"><div class="wrap">
   <div class="top">
     <div class="blob"></div>
-    <a class="logo" href="/" title="Home" style="display:flex;align-items:center;gap:9px;text-decoration:none;color:inherit"><span class="logomark"><svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="11" fill="#FFD21F"/><path d="M13 11h22l-11 19z" fill="#FF4F7B" stroke="#111111" stroke-width="3" stroke-linejoin="round"/><rect x="13" y="35" width="22" height="4" rx="2" fill="#111111"/></svg></span>
-    <span class="brand">Reeldrop</span></a>
+    <span class="logomark"><svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="11" fill="#FFD21F"/><path d="M13 11h22l-11 19z" fill="#FF4F7B" stroke="#111111" stroke-width="3" stroke-linejoin="round"/><rect x="13" y="35" width="22" height="4" rx="2" fill="#111111"/></svg></span>
+    <span class="brand">Reeldrop</span>
     <div class="tbtns">
-      <a class="ibtn" title="GitHub" aria-label="GitHub" href="https://github.com/Yuragi-z" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" style="width:21px;height:21px;fill:currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg></a>
       <button class="ibtn" title="Queue" onclick="show('queue')"><svg class="ic"><use href="#i-clock"/></svg></button>
       <button class="ibtn" title="Settings" onclick="show('settings')"><svg class="ic"><use href="#i-sliders"/></svg></button>
     </div>
@@ -1225,7 +901,6 @@ background:var(--green);color:var(--ink)}
   <div class="seg">
     <button id="mv" class="on"><svg class="ic"><use href="#i-vid"/></svg> Video MP4</button>
     <button id="ma"><svg class="ic"><use href="#i-mus"/></svg> Audio MP3</button>
-    <button id="mi"><svg class="ic"><use href="#i-img"/></svg> Pins JPG</button>
   </div>
 
   <div id="qblock">
@@ -1297,15 +972,7 @@ background:var(--green);color:var(--ink)}
     <button class="fchip on" data-f="all">All <span id="cAll">0</span></button>
     <button class="fchip" data-f="video">Videos</button>
     <button class="fchip" data-f="audio">Audios</button>
-    <button class="fchip" data-f="frames">Pins</button>
-    <select id="sortsel" class="sortsel" title="Sort library">
-      <option value="new">Newest first</option>
-      <option value="old">Oldest first</option>
-      <option value="az">Name A–Z</option>
-      <option value="za">Name Z–A</option>
-      <option value="big">Biggest first</option>
-      <option value="small">Smallest first</option>
-    </select>
+    <button class="fchip" data-f="frames">Frames</button>
   </div>
   <div id="liblist"></div>
   <div class="card storage" id="storagebox" style="display:none">
@@ -1331,8 +998,8 @@ background:var(--green);color:var(--ink)}
   <div class="card setcard">
     <h3>Instagram cookies</h3>
     <p>Many private or login-walled reels need your browser cookies. Export a
-      <b>cookies.txt</b> file next to app.py (<b>COOKIES_FILE=cookies.txt</b>), or paste its
-      contents into a <b>COOKIES_TXT</b> environment variable on your host (e.g. Render → Environment).</p>
+      <b>cookies.txt</b> file next to app.py, then start the app with
+      <b>COOKIES_FILE=cookies.txt</b>.</p>
     <p>Status: <span class="tag" id="setCookies">…</span></p>
   </div>
   <div class="card setcard">
@@ -1365,11 +1032,8 @@ const PCOLOR={youtube:'var(--pink)',instagram:'var(--violet)',pinterest:'var(--g
 const IMG_EXTS=['png','jpg','jpeg','webp','gif'];
 const fmtT=s=>(s==null?'':`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`);
 const fmtMB=b=>b>=1073741824?(b/1073741824).toFixed(1)+' GB':b>=1048576?(b/1048576).toFixed(b<10485760?1:0)+' MB':Math.max(1,Math.round(b/1024))+' KB';
-async function post(u,b){const c=new AbortController();const t=setTimeout(()=>c.abort(),45000);
-try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b),signal:c.signal});
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
 const j=await r.json();if(!r.ok)throw new Error(j.error||'Something went wrong');return j}
-catch(e){if(e.name==='AbortError')throw new Error('This is taking too long — the site may be blocking us. Try again in a minute, or add cookies in Settings.');throw e}
-finally{clearTimeout(t)}}
 function show(id){
   $$('.screen').forEach(s=>s.classList.toggle('active',s.id==='s-'+id));
   const navHidden=(id==='ready'||id==='saving');
@@ -1398,7 +1062,7 @@ async function loadTypes(){
   const rows=[
     ['video','Videos',vc,'var(--violet)','i-vid'],
     ['audio','Audios',ac,'var(--sun)','i-mus'],
-    ['frames','Pins',fc,'var(--green)','i-img']];
+    ['frames','Frames',fc,'var(--green)','i-img']];
   $('types').innerHTML=rows.map(([f,name,n,col,icon])=>`
     <button class="trow" onclick="openType('${f}')">
       <span class="ttab" style="background:${col}"></span>
@@ -1413,7 +1077,7 @@ function openType(f){FILT=f;window._collFilter=null;
 async function doFetch(){
   const url=$('url').value.trim();const m=$('msg');m.className='msg';m.textContent='Fetching…';$('go').disabled=true;
   try{const info=await post('/api/info',{url});
-    INFO=info;CUR_URL=url;MODE=((INFO.platform||'')==='pinterest'&&(INFO.modes||[]).includes('image'))?'image':((INFO.modes||['video']).includes('video')?'video':'image');SEL_H='';$('rmsg').textContent='';
+    INFO=info;CUR_URL=url;MODE='video';SEL_H='';$('rmsg').textContent='';
     m.textContent='';renderReady();show('ready')}
   catch(e){m.className='msg err';m.textContent=e.message}
   $('go').disabled=false}
@@ -1430,7 +1094,6 @@ function renderReady(){
   if(INFO.width&&INFO.height)bits.push(INFO.width+' x '+INFO.height);
   if(INFO.fps)bits.push(Math.round(INFO.fps)+' fps');
   if(!INFO.width&&INFO.duration)bits.push(fmtT(INFO.duration));
-  if(INFO.image_count)bits.push(INFO.image_count+(INFO.image_count===1?' photo':' photos'));
   $('pmeta').textContent=bits.join(' · ');
   $('pdur').textContent=fmtT(INFO.duration);
   const img=$('pthumb');
@@ -1452,26 +1115,16 @@ function buildQ(){
   $$('#qchips .qchip').forEach(x=>x.classList.toggle('on',x.dataset.h===String(SEL_H)));
 }
 function updateSeg(){
-  const modes=INFO.modes||['video','audio'];
-  $('mv').style.display=(modes.includes('video')||MODE==='video')?'':'none';
-  $('ma').style.display=(modes.includes('audio')||MODE==='audio')?'':'none';
-  $('mi').style.display=(modes.includes('image')||MODE==='image')?'':'none';
   $('mv').classList.toggle('on',MODE==='video');
   $('ma').classList.toggle('on',MODE==='audio');
-  $('mi').classList.toggle('on',MODE==='image');
   $('qblock').style.display=MODE==='video'?'':'none';
-  const sv=$('coll');
-  if(sv&&[...sv.options].some(o=>o.value===MODE))sv.value=MODE; // Save-to follows the seg
 }
 $('mv').onclick=()=>{MODE='video';updateSeg();updateSize()};
 $('ma').onclick=()=>{MODE='audio';updateSeg();updateSize()};
-$('mi').onclick=()=>{MODE='image';updateSeg();updateSize()};
 function updateSize(){
   let label='Download';
   const S=INFO.sizes||{};
-  if(MODE==='image'){
-    if(INFO.image_count>1)label='Download · '+INFO.image_count+' images';
-  }else if(MODE==='audio'){
+  if(MODE==='audio'){
     if(INFO.audio_size)label='Download · about '+fmtMB(INFO.audio_size);
   }else{
     let v=S[String(SEL_H)]||0;
@@ -1480,19 +1133,17 @@ function updateSize(){
   }
   $('dl').innerHTML=`<svg class="ic" style="width:17px;height:17px"><use href="#i-dl"/></svg> ${label}`;
 }
-function loadCollSelect(){
-  // Save-to always lists Videos / Audios / Frames, like the library filters.
-  // A link that can't supply one of them still offers it: Frames falls back
-  // to the video's own frame, so nothing is ever missing from this menu.
-  const opts=[['video','Videos'],['audio','Audios'],['image','Frames']];
-  if(!opts.some(([m])=>m===MODE))MODE=opts[0][0];
-  $('coll').innerHTML=opts.map(([m,l])=>
-    `<option value="${m}"${m===MODE?' selected':''}>${l}</option>`).join('');
+async function loadCollSelect(){
+  try{const d=await(await fetch('/api/collections')).json();
+  const names=d.collections.map(c=>c.name);
+  if(!names.includes(COLL))COLL='Unsorted';
+  $('coll').innerHTML=names.map(n=>`<option${n===COLL?' selected':''}>${n}</option>`).join('')}
+  catch(e){$('coll').innerHTML='<option>Unsorted</option>'}
 }
-$('coll').onchange=()=>{MODE=$('coll').value;updateSeg();updateSize()};
+$('coll').onchange=()=>{COLL=$('coll').value};
 $('dl').onclick=async()=>{
   $('dl').disabled=true;$('rmsg').textContent='';
-  try{const {job_id}=await post('/api/download',{url:CUR_URL,mode:MODE,height:MODE==='image'?null:SEL_H,collection:COLL||'Unsorted'});
+  try{const {job_id}=await post('/api/download',{url:CUR_URL,mode:MODE,height:SEL_H,collection:$('coll').value});
     JOB=job_id;startSaving()}
   catch(e){$('rmsg').textContent=e.message}
   $('dl').disabled=false};
@@ -1503,12 +1154,11 @@ function setRow(n,state,text){const el=$('ck'+n);el.className='ck st-'+state;
 function startSaving(){
   const p=INFO.platform||'';
   $('svtitle').textContent=INFO.title||'Untitled';
-  $('svmeta').textContent=`${PLATFORM[p]||'Video'} · ${MODE==='audio'?'MP3':MODE==='image'?'JPG':(INFO&&INFO.image_count>0&&MODE==='video')?'MP4 + JPG':'MP4'}${MODE==='video'&&SEL_H?' '+SEL_H+'p':''}`;
+  $('svmeta').textContent=`${PLATFORM[p]||'Video'} · ${MODE==='audio'?'MP3':'MP4'}${MODE==='video'&&SEL_H?' '+SEL_H+'p':''}`;
   const th=$('svthumb');th.style.background=PCOLOR[p]||'var(--violet)';
   th.innerHTML=INFO.thumbnail?`<img src="${INFO.thumbnail}" alt="">`:(MODE==='audio'?'♪':'<svg class="ic"><use href="#i-play"/></svg>');
-  const both=MODE==='video'&&INFO&&INFO.image_count>0; // mixed carousel: clip + photo slides
-  $('ck2l').textContent=MODE==='audio'?'Downloading audio':MODE==='image'?'Downloading images':'Downloading video';
-  $('ck3l').textContent=MODE==='audio'?'Converting to MP3':MODE==='image'?'Adding to library':both?'Saving video + photos':'Joining video and audio';
+  $('ck2l').textContent=MODE==='audio'?'Downloading audio':'Downloading video';
+  $('ck3l').textContent=MODE==='audio'?'Converting to MP3':'Joining video and audio';
   $('ck4l').textContent='Saved to '+(COLL||'Unsorted');
   setRow(2,'next','Next');setRow(3,'next','Next');setRow(4,'last','Last');
   $('pct').textContent='0';$('fill').style.width='0%';$('bytes').textContent='0 MB of —';$('eta').textContent='';
@@ -1550,20 +1200,16 @@ async function loadUpNext(status){
   const p=nx.url.toLowerCase();
   const plat=p.includes('pinterest')||p.includes('pin.it')?'Pinterest':p.includes('instagram')?'Instagram':p.includes('youtube')||p.includes('youtu.be')?'YouTube':'Video';
   $('unthumb').style.background=nx.mode==='audio'?'var(--sun)':(p.includes('instagram')?'var(--violet)':p.includes('pinterest')?'var(--green)':'var(--pink)');
-  $('unthumb').textContent=nx.mode==='audio'?'♪':nx.mode==='image'?'🖼':'▶';
+  $('unthumb').textContent=nx.mode==='audio'?'♪':'▶';
   $('untitle').textContent=nx.title||nx.url;
-  $('unmeta').textContent=`${plat} · ${nx.mode==='audio'?'MP3':nx.mode==='image'?'JPG':'MP4'} · waiting`;
+  $('unmeta').textContent=`${plat} · ${nx.mode==='audio'?'MP3':'MP4'} · waiting`;
   $('upnextbox').style.display=''}
   catch(e){$('upnextbox').style.display='none'}}
 $('keepbtn').onclick=()=>{clearInterval(POLL);show('home')};
 $('svclose').onclick=()=>{clearInterval(POLL);show('home')};
 
 /* ---------------- library ---------------- */
-let LIB=[],FILT='all',Q='',SORT='new';
-const SORTCMP={new:(a,b)=>(b.ts||0)-(a.ts||0),old:(a,b)=>(a.ts||0)-(b.ts||0),
-  az:(a,b)=>String(a.name||'').localeCompare(String(b.name||'')),
-  za:(a,b)=>String(b.name||'').localeCompare(String(a.name||'')),
-  big:(a,b)=>(b.size||0)-(a.size||0),small:(a,b)=>(a.size||0)-(b.size||0)};
+let LIB=[],FILT='all',Q='';
 function libFiltered(){
   return LIB.filter(it=>{
     if(FILT==='video'&&!(it.mode==='video'))return false;
@@ -1581,7 +1227,7 @@ async function loadLib(){
   renderLib()}
   catch(e){$('liblist').innerHTML='<div class="empty">Could not load the library.</div>'}}
 function renderLib(){
-  const items=libFiltered().sort(SORTCMP[SORT]||SORTCMP.new);
+  const items=libFiltered();
   if(window._collFilter){
     const bar=document.createElement('div');bar.className='fchips';
     bar.innerHTML=`<button class="fchip on" onclick="window._collFilter=null;renderLib()">✕ ${window._collFilter}</button>`;
@@ -1615,7 +1261,6 @@ function renderLib(){
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 $$('#fchips .fchip').forEach(b=>b.onclick=()=>{FILT=b.dataset.f;window._collFilter=null;
   $$('#fchips .fchip').forEach(x=>x.classList.toggle('on',x===b));renderLib()});
-$('sortsel').onchange=()=>{SORT=$('sortsel').value;renderLib()};
 $('searchbtn').onclick=()=>{const r=$('searchrow');r.classList.toggle('on');if(r.classList.contains('on'))$('q').focus();else{$('q').value='';Q='';renderLib()}};
 $('q').addEventListener('input',()=>{Q=$('q').value.trim().toLowerCase();renderLib()});
 
@@ -1630,7 +1275,7 @@ async function loadQueue(){
       j.status==='error'?'<span class="qstat err">Failed</span>':
       j.status==='processing'?'<span class="qstat">Joining</span>':
       j.status==='queued'?'<span class="qstat wait">Waiting</span>':'<span class="qstat">'+Math.round(j.percent||0)+'%</span>';
-    const meta=[j.mode==='audio'?'MP3':j.mode==='image'?'JPG':'MP4',j.collection?('→ '+j.collection):''].filter(Boolean).join(' · ');
+    const meta=[j.mode==='audio'?'MP3':'MP4',j.collection?('→ '+j.collection):''].filter(Boolean).join(' · ');
     return `<div class="card qcard">
       <div class="qtop"><div class="qname">${esc(j.title||j.url||'')}</div>${stat}</div>
       <p class="qmeta">${meta}</p>
@@ -1653,8 +1298,7 @@ async function loadSettings(){
 /* ---------------- boot ---------------- */
 const pend=sessionStorage.getItem('rs_pending');
 if(pend){sessionStorage.removeItem('rs_pending');
-  try{const {url,info}=JSON.parse(pend);$('url').value=url;INFO=info;CUR_URL=url;
-    MODE=((INFO.platform||'')==='pinterest'&&(INFO.modes||[]).includes('image'))?'image':((INFO.modes||['video']).includes('video')?'video':'image');SEL_H='';
+  try{const {url,info}=JSON.parse(pend);$('url').value=url;INFO=info;CUR_URL=url;MODE='video';SEL_H='';
     renderReady();show('ready')}
   catch(e){show('home')}}
 else if(location.hash==='#library')show('library');
@@ -1667,16 +1311,7 @@ PAGE_LIBRARY = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%23FFD21F'/%3E%3Cpath d='M13 11h22l-11 19z' fill='%23FF4F7B' stroke='%23111111' stroke-width='3' stroke-linejoin='round'/%3E%3Crect x='13' y='35' width='22' height='4' rx='2' fill='%23111111'/%3E%3C/svg%3E">
-<title>Reeldrop Library — Your Saved Videos, Audio and Pins</title>
-<meta name="description" content="Browse, search and play everything you have saved with Reeldrop — videos, MP3 audio and photo pins from YouTube, Instagram and Pinterest, sorted into one library.">
-<meta name="keywords" content="video library, saved videos, downloaded reels, mp3 collection, media library, photo pins">
-<meta name="robots" content="index, follow">
-<link rel="canonical" href="{{BASE}}/library">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="Reeldrop">
-<meta property="og:title" content="Reeldrop Library — Your Saved Videos, Audio and Pins">
-<meta property="og:description" content="Everything you save with Reeldrop, sorted into videos, audios and pins.">
-<meta property="og:url" content="{{BASE}}/library">
+<title>Reeldrop — Library</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -1709,10 +1344,6 @@ background:#fff;flex:0 0 34px}
 .trow .cnt{margin-left:auto;font-size:14px;font-weight:700}
 .trow.on{background:#fff;border:var(--line);box-shadow:3px 3px 0 var(--ink)}
 .storage{margin-top:auto;background:#fff;border:var(--line);border-radius:14px;box-shadow:var(--sh);padding:14px 16px}
-.ghbtn{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;background:#fff;
-  border:var(--line);border-radius:12px;box-shadow:3px 3px 0 var(--ink);margin-top:16px;align-self:flex-start}
-.ghbtn svg{width:22px;height:22px;fill:var(--ink);display:block}
-.ghbtn:active{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--ink)}
 .srow{display:flex;justify-content:space-between;font-weight:700;font-size:14.5px}
 .sbar{height:15px;background:var(--paper);border:2.5px solid var(--ink);border-radius:999px;overflow:hidden;margin-top:9px}
 .sbar div{height:100%;background:var(--ink);width:0}
@@ -1733,9 +1364,7 @@ h1.head{font-size:clamp(40px,5vw,58px);margin:34px 0 4px}
 cursor:pointer;box-shadow:2px 2px 0 var(--ink);color:var(--ink)}
 .fchip.on{background:var(--ink);color:#fff}
 .sortchip{margin-left:auto;background:#fff;border:var(--line);border-radius:999px;padding:9px 18px;font-weight:700;
-font-size:14px;box-shadow:2px 2px 0 var(--ink);display:flex;align-items:center;gap:8px;cursor:pointer}
-.sortchip select{border:0;background:transparent;font:700 14px "Space Grotesk",sans-serif;color:var(--ink);
-  cursor:pointer;outline:none;padding:0}
+font-size:14px;box-shadow:2px 2px 0 var(--ink);display:flex;align-items:center;gap:8px}
 /* cards grid */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:22px;margin-top:18px}
 .gcard{background:#fff;border:var(--line);border-radius:16px;box-shadow:var(--sh);overflow:hidden;text-decoration:none;
@@ -1773,14 +1402,6 @@ width:min(560px,100%);max-height:92vh;overflow:auto;padding:26px 28px 28px;posit
 .mclose{position:absolute;top:16px;right:16px;width:40px;height:40px;background:#fff;border:var(--line);
 border-radius:11px;box-shadow:2px 2px 0 var(--ink);cursor:pointer;display:grid;place-items:center;color:var(--ink)}
 .modal h2{margin:0 0 16px;font-size:26px}
-/* settings */
-.card{background:#fff;border:var(--line);border-radius:16px;box-shadow:var(--sh)}
-.setcard{padding:18px;margin-top:16px}
-.setcard h3{margin:0 0 8px;font-size:16.5px}
-.setcard p{margin:4px 0;font-size:14px;color:#3a3f4a;word-break:break-all}
-.tag{display:inline-block;font-size:12px;font-weight:700;border:2.5px solid var(--ink);border-radius:999px;padding:3px 11px;
-background:var(--green);color:var(--ink)}
-.tag.off{background:var(--pink);color:#fff}
 .frow{display:flex;gap:11px}
 .frow input{flex:1;min-width:0;border:var(--line);border-radius:13px;padding:15px 16px;font-size:15.5px;background:#fff;outline:none}
 .frow input:focus{outline:2px solid var(--violet)}
@@ -1868,16 +1489,15 @@ color:#D81B4F;font-weight:700;font-size:14.5px;box-shadow:4px 4px 0 #D81B4F;disp
 <symbol id="i-sort" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16m0 0l-3-3m3 3l3-3M17 20V4m0 0l-3 3m3-3l3 3"/></symbol>
 <symbol id="i-dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></symbol>
-<symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
 </svg>
 
 <div class="layout">
   <!-- ============ SIDEBAR ============ -->
   <aside class="side">
-    <a class="logo" href="/" title="Home" style="text-decoration:none;color:inherit">
+    <div class="logo">
       <span class="logomark"><svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="11" fill="#FFD21F"/><path d="M13 11h22l-11 19z" fill="#FF4F7B" stroke="#111111" stroke-width="3" stroke-linejoin="round"/><rect x="13" y="35" width="22" height="4" rx="2" fill="#111111"/></svg></span>
       Reeldrop
-    </a>
+    </div>
     <a class="newbtn" href="/" id="newdl"><svg class="ic" style="width:19px;height:19px"><use href="#i-plus"/></svg> New download</a>
     <div class="sidelabel">LIBRARY</div>
     <button class="trow on" data-f="video">
@@ -1890,19 +1510,12 @@ color:#D81B4F;font-weight:700;font-size:14.5px;box-shadow:4px 4px 0 #D81B4F;disp
     </button>
     <button class="trow" data-f="frames">
       <span class="tic" style="background:var(--green)"><svg class="ic"><use href="#i-img"/></svg></span>
-      Pins <span class="cnt" id="cntF">0</span>
-    </button>
-    <button class="trow" id="setbtn">
-      <span class="tic" style="background:var(--violet)"><svg class="ic"><use href="#i-sliders"/></svg></span>
-      Settings
+      Frames <span class="cnt" id="cntF">0</span>
     </button>
     <div class="storage">
       <div class="srow"><span>Storage</span><span id="ssize">0 MB</span></div>
       <div class="sbar"><div id="sfill"></div></div>
     </div>
-    <a class="ghbtn" href="https://github.com/Yuragi-z" target="_blank" rel="noopener" aria-label="GitHub" title="GitHub">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-    </a>
   </aside>
 
   <!-- ============ MAIN ============ -->
@@ -1919,25 +1532,11 @@ color:#D81B4F;font-weight:700;font-size:14.5px;box-shadow:4px 4px 0 #D81B4F;disp
     <p class="subhead" id="subhead">…</p>
 
     <div class="fchips" id="fchips">
-      <button class="fchip" data-t="all">All</button>
-      <button class="fchip on" data-t="video">Videos</button>
-      <button class="fchip" data-t="audio">Audios</button>
-      <button class="fchip" data-t="frames">Pins</button>
-      <button class="fchip on" data-p="all">Any platform</button>
+      <button class="fchip on" data-p="all">All</button>
       <button class="fchip" data-p="youtube">YouTube</button>
       <button class="fchip" data-p="instagram">Instagram</button>
       <button class="fchip" data-p="pinterest">Pinterest</button>
-      <label class="sortchip" title="Sort library">
-        <svg class="ic" style="width:15px;height:15px"><use href="#i-sort"/></svg>
-        <select id="sortsel">
-          <option value="new">Newest first</option>
-          <option value="old">Oldest first</option>
-          <option value="az">Name A–Z</option>
-          <option value="za">Name Z–A</option>
-          <option value="big">Biggest first</option>
-          <option value="small">Smallest first</option>
-        </select>
-      </label>
+      <span class="sortchip"><svg class="ic" style="width:15px;height:15px"><use href="#i-sort"/></svg> Newest first</span>
     </div>
 
     <div class="grid" id="grid"></div>
@@ -1968,7 +1567,7 @@ color:#D81B4F;font-weight:700;font-size:14.5px;box-shadow:4px 4px 0 #D81B4F;disp
         <button class="btn pink" id="mgo">Fetch</button>
       </div>
       <div class="fmeta">
-        <span class="tchip y">Video MP4</span><span class="tchip">Audio MP3</span><span class="tchip">Pins JPG</span>
+        <span class="tchip y">Video MP4</span><span class="tchip">Audio MP3</span>
         <span class="tnote">Pick quality after you fetch</span>
       </div>
       <div class="msg" id="mmsg"></div>
@@ -1989,7 +1588,6 @@ color:#D81B4F;font-weight:700;font-size:14.5px;box-shadow:4px 4px 0 #D81B4F;disp
       <div class="seg">
         <button id="mmv" class="on"><svg class="ic"><use href="#i-vid"/></svg> Video MP4</button>
         <button id="mma"><svg class="ic"><use href="#i-mus"/></svg> Audio MP3</button>
-        <button id="mmi"><svg class="ic"><use href="#i-img"/></svg> Pins JPG</button>
       </div>
       <div id="mqblock">
         <div class="lbl">Quality</div>
@@ -2025,58 +1623,20 @@ color:#D81B4F;font-weight:700;font-size:14.5px;box-shadow:4px 4px 0 #D81B4F;disp
   </div>
 </div>
 
-<!-- ============ SETTINGS MODAL ============ -->
-<div class="ovl" id="setovl">
-  <div class="modal">
-    <button class="mclose" id="setclose"><svg class="ic"><use href="#i-x"/></svg></button>
-    <h2>Settings</h2>
-    <div class="card setcard">
-      <h3>About</h3>
-      <p>Reeldrop — local downloader for YouTube, Instagram and Pinterest.</p>
-      <p>yt-dlp <b id="setYtdlp">…</b> · ffmpeg <span class="tag" id="setFfmpeg">…</span></p>
-    </div>
-    <div class="card setcard">
-      <h3>Instagram cookies</h3>
-      <p>Many private or login-walled reels need your browser cookies. Export a
-        <b>cookies.txt</b> file next to app.py (<b>COOKIES_FILE=cookies.txt</b>), or paste its
-        contents into a <b>COOKIES_TXT</b> environment variable on your host (e.g. Render → Environment).</p>
-      <p>Status: <span class="tag" id="setCookies">…</span></p>
-    </div>
-    <div class="card setcard">
-      <h3>Storage</h3>
-      <p id="setDir">…</p>
-      <p>Used: <b id="setSize">…</b></p>
-    </div>
-    <div class="card setcard">
-      <h3>Use it right</h3>
-      <p>Only save clips you own, have permission to use, or that are licensed for reuse.
-        Platforms have their own rules and creators own their work.</p>
-      <p style="color:#6a707c">Not affiliated with YouTube, Instagram or Pinterest.</p>
-    </div>
-  </div>
-</div>
-
 <script>
 const $=i=>document.getElementById(i);
 const $$=i=>document.querySelectorAll(i);
 const IMG_EXTS=['png','jpg','jpeg','webp','gif'];
 const PLATFORM={youtube:'YouTube video',instagram:'Instagram Reel',pinterest:'Pinterest pin'};
 const PCOLOR={youtube:'var(--pink)',instagram:'var(--violet)',pinterest:'var(--green)'};
-let LIB=[],FILT='video',PLAT='all',Q='',SORT='new';
-const SORTCMP={new:(a,b)=>(b.ts||0)-(a.ts||0),old:(a,b)=>(a.ts||0)-(b.ts||0),
-  az:(a,b)=>String(a.name||'').localeCompare(String(b.name||'')),
-  za:(a,b)=>String(b.name||'').localeCompare(String(a.name||'')),
-  big:(a,b)=>(b.size||0)-(a.size||0),small:(a,b)=>(a.size||0)-(b.size||0)};
+let LIB=[],FILT='video',PLAT='all',Q='';
 let INFO=null,CUR_URL='',MODE='video',SEL_H='',COLL='Unsorted',JOB=null,POLL=null;
 const fmtT=s=>(s==null?'':`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`);
 const fmtMB=b=>b>=1073741824?(b/1073741824).toFixed(1)+' GB':b>=1048576?(b/1048576).toFixed(b<10485760?1:0)+' MB':Math.max(1,Math.round(b/1024))+' KB';
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function post(u,b){const c=new AbortController();const t=setTimeout(()=>c.abort(),45000);
-try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b),signal:c.signal});
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
 const j=await r.json();if(!r.ok)throw new Error(j.error||'Something went wrong');return j}
-catch(e){if(e.name==='AbortError')throw new Error('This is taking too long — the site may be blocking us. Try again in a minute, or add cookies in Settings.');throw e}
-finally{clearTimeout(t)}}
-const isType=it=>FILT==='all'||(FILT==='frames'?IMG_EXTS.includes((it.ext||'').toLowerCase()):it.mode===FILT);
+const isType=it=>FILT==='frames'?IMG_EXTS.includes((it.ext||'').toLowerCase()):it.mode===FILT;
 
 /* ---------------- library ---------------- */
 async function loadLib(){
@@ -2090,18 +1650,16 @@ async function loadLib(){
   render()}
   catch(e){$('grid').innerHTML='';$('empty').style.display='';$('empty').textContent='Could not load the library.'}}
 function render(){
-  const names={all:'Everything',video:'Videos',audio:'Audios',frames:'Pins'};
+  const names={video:'Videos',audio:'Audios',frames:'Frames'};
   const items=LIB.filter(it=>{
     if(!isType(it))return false;
     if(PLAT!=='all'&&it.platform!==PLAT)return false;
     if(Q&&!(it.name||'').toLowerCase().includes(Q))return false;
-    return true}).sort(SORTCMP[SORT]||SORTCMP.new);
+    return true});
   const typeItems=LIB.filter(isType);
   const totalSize=typeItems.reduce((a,b)=>a+b.size,0);
-  $('head').textContent=names[FILT]||'Everything';
-  $('subhead').textContent=FILT==='all'
-    ? `${typeItems.length} item${typeItems.length===1?'':'s'} · ${fmtMB(totalSize)}`
-    : `${typeItems.length} ${names[FILT].toLowerCase()} · ${fmtMB(totalSize)}`;
+  $('head').textContent=names[FILT];
+  $('subhead').textContent=`${typeItems.length} ${names[FILT].toLowerCase()} · ${fmtMB(totalSize)}`;
   const html=items.map((it,i)=>{
     const col=it.platform==='youtube'?'var(--pink)':it.platform==='instagram'?'var(--violet)':it.platform==='pinterest'?'var(--green)':'var(--sun)';
     const plat=it.platform==='youtube'?'YouTube':it.platform==='instagram'?'Instagram':it.platform==='pinterest'?'Pinterest':'File';
@@ -2131,16 +1689,10 @@ function render(){
   $('empty').style.display=items.length?'none':'';
   if(!items.length)$('empty').textContent=LIB.length?'Nothing matches this filter.':'Nothing here yet. Paste a link and your clips land here.';
 }
-function setType(f){
-  FILT=f;
-  $$('.side .trow[data-f]').forEach(x=>x.classList.toggle('on',x.dataset.f===f));
-  $$('#fchips .fchip[data-t]').forEach(x=>x.classList.toggle('on',x.dataset.t===f));
-  render()}
-$$('.side .trow[data-f]').forEach(b=>b.onclick=()=>setType(b.dataset.f));
-$$('#fchips .fchip[data-t]').forEach(b=>b.onclick=()=>setType(b.dataset.t));
-$$('#fchips .fchip[data-p]').forEach(b=>b.onclick=()=>{PLAT=b.dataset.p;
-  $$('#fchips .fchip[data-p]').forEach(x=>x.classList.toggle('on',x===b));render()});
-$('sortsel').onchange=()=>{SORT=$('sortsel').value;render()};
+$$('.side .trow').forEach(b=>b.onclick=()=>{FILT=b.dataset.f;
+  $$('.side .trow').forEach(x=>x.classList.toggle('on',x===b));render()});
+$$('#fchips .fchip').forEach(b=>b.onclick=()=>{PLAT=b.dataset.p;
+  $$('#fchips .fchip').forEach(x=>x.classList.toggle('on',x===b));render()});
 $('q').addEventListener('input',()=>{Q=$('q').value.trim().toLowerCase();render()});
 
 /* ---------------- downloading banner ---------------- */
@@ -2152,7 +1704,7 @@ async function pollJobs(){
   $('dltitle').textContent=act.title||act.url||'Downloading…';
   const p=(act.url||'').toLowerCase();
   const plat=p.includes('pinterest')||p.includes('pin.it')?'Pinterest':p.includes('instagram')?'Instagram':(p.includes('youtube')||p.includes('youtu.be'))?'YouTube':'Video';
-  $('dlmeta').textContent=`${plat} · ${act.mode==='audio'?'MP3':act.mode==='image'?'JPG':'MP4'}${act.height?' '+act.height+'p':''} · ${act.status==='processing'?'Joining video and audio':act.status==='queued'?'Waiting':'Downloading'}`;
+  $('dlmeta').textContent=`${plat} · ${act.mode==='audio'?'MP3':'MP4'}${act.height?' '+act.height+'p':''} · ${act.status==='processing'?'Joining video and audio':act.status==='queued'?'Waiting':'Downloading'}`;
   let pct=act.percent||0,speedTxt='';
   try{const pr=await(await fetch('/api/progress/'+act.job_id)).json();
     const dl=pr.downloaded||0,tot=pr.total||0;
@@ -2182,28 +1734,12 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 async function doFetch(){
   const url=$('murl').value.trim();const m=$('mmsg');m.className='msg';m.textContent='Fetching…';$('mgo').disabled=true;
   try{const info=await post('/api/info',{url});
-    INFO=info;CUR_URL=url;MODE=((INFO.platform||'')==='pinterest'&&(INFO.modes||[]).includes('image'))?'image':((INFO.modes||['video']).includes('video')?'video':'image');SEL_H='';$('mrmsg').textContent='';
+    INFO=info;CUR_URL=url;MODE='video';SEL_H='';$('mrmsg').textContent='';
     m.textContent='';renderReady();$('mform').style.display='none';$('mready').style.display=''}
   catch(e){m.className='msg err';m.textContent=e.message}
   $('mgo').disabled=false}
 $('mgo').onclick=doFetch;
 $('murl').addEventListener('keydown',e=>{if(e.key==='Enter')doFetch()});
-
-/* ---------------- settings modal ---------------- */
-async function loadSettings(){
-  try{const s=await(await fetch('/api/settings')).json();
-  $('setYtdlp').textContent=s.ytdlp;
-  const f=$('setFfmpeg');f.textContent=s.ffmpeg?'installed':'missing';f.className='tag'+(s.ffmpeg?'':' off');
-  const c=$('setCookies');c.textContent=s.cookies_set?'set':'not set';c.className='tag'+(s.cookies_set?'':' off');
-  $('setDir').textContent=s.download_dir;
-  $('setSize').textContent=fmtMB(s.size)}
-  catch(e){}}
-function openSettings(){$('setovl').classList.add('on');loadSettings()}
-function closeSettings(){$('setovl').classList.remove('on')}
-$('setbtn').onclick=openSettings;
-$('setclose').onclick=closeSettings;
-$('setovl').onclick=e=>{if(e.target===$('setovl'))closeSettings()};
-document.addEventListener('keydown',e=>{if(e.key==='Escape')closeSettings()});
 
 function renderReady(){
   const p=INFO.platform||'';
@@ -2214,7 +1750,6 @@ function renderReady(){
   if(INFO.width&&INFO.height)bits.push(INFO.width+' x '+INFO.height);
   if(INFO.fps)bits.push(Math.round(INFO.fps)+' fps');
   if(!INFO.width&&INFO.duration)bits.push(fmtT(INFO.duration));
-  if(INFO.image_count)bits.push(INFO.image_count+(INFO.image_count===1?' photo':' photos'));
   $('mpmeta').textContent=bits.join(' · ');
   $('mpdur').textContent=fmtT(INFO.duration);
   const img=$('mpthumb');
@@ -2234,44 +1769,32 @@ function buildQ(){
   $$('#mqchips .qchip').forEach(x=>x.classList.toggle('on',x.dataset.h===String(SEL_H)));
 }
 function updateSeg(){
-  const modes=INFO.modes||['video','audio'];
-  $('mmv').style.display=(modes.includes('video')||MODE==='video')?'':'none';
-  $('mma').style.display=(modes.includes('audio')||MODE==='audio')?'':'none';
-  $('mmi').style.display=(modes.includes('image')||MODE==='image')?'':'none';
   $('mmv').classList.toggle('on',MODE==='video');
   $('mma').classList.toggle('on',MODE==='audio');
-  $('mmi').classList.toggle('on',MODE==='image');
   $('mqblock').style.display=MODE==='video'?'':'none';
-  const sv=$('mcoll');
-  if(sv&&[...sv.options].some(o=>o.value===MODE))sv.value=MODE; // Save-to follows the seg
 }
 $('mmv').onclick=()=>{MODE='video';updateSeg();updateSize()};
 $('mma').onclick=()=>{MODE='audio';updateSeg();updateSize()};
-$('mmi').onclick=()=>{MODE='image';updateSeg();updateSize()};
 function updateSize(){
   let label='Download';
   const S=INFO.sizes||{};
-  if(MODE==='image'){
-    if(INFO.image_count>1)label='Download · '+INFO.image_count+' images';
-  }else if(MODE==='audio'){if(INFO.audio_size)label='Download · about '+fmtMB(INFO.audio_size)}
+  if(MODE==='audio'){if(INFO.audio_size)label='Download · about '+fmtMB(INFO.audio_size)}
   else{let v=S[String(SEL_H)]||0;
     if(!v){const nums=Object.values(S);v=nums.length?Math.max(...nums):0}
     if(v){const tot=v+(INFO.audio_size||0);label='Download · about '+fmtMB(tot)}}
   $('mdl').innerHTML=`<svg class="ic" style="width:17px;height:17px"><use href="#i-dl"/></svg> ${label}`;
 }
-function loadCollSelect(){
-  // Save-to always lists Videos / Audios / Frames, like the library filters.
-  // A link that can't supply one of them still offers it: Frames falls back
-  // to the video's own frame, so nothing is ever missing from this menu.
-  const opts=[['video','Videos'],['audio','Audios'],['image','Frames']];
-  if(!opts.some(([m])=>m===MODE))MODE=opts[0][0];
-  $('mcoll').innerHTML=opts.map(([m,l])=>
-    `<option value="${m}"${m===MODE?' selected':''}>${l}</option>`).join('');
+async function loadCollSelect(){
+  try{const d=await(await fetch('/api/collections')).json();
+  const names=d.collections.map(c=>c.name);
+  if(!names.includes(COLL))COLL='Unsorted';
+  $('mcoll').innerHTML=names.map(n=>`<option${n===COLL?' selected':''}>${n}</option>`).join('')}
+  catch(e){$('mcoll').innerHTML='<option>Unsorted</option>'}
 }
-$('mcoll').onchange=()=>{MODE=$('mcoll').value;updateSeg();updateSize()};
+$('mcoll').onchange=()=>{COLL=$('mcoll').value};
 $('mdl').onclick=async()=>{
   $('mdl').disabled=true;$('mrmsg').textContent='';
-  try{const {job_id}=await post('/api/download',{url:CUR_URL,mode:MODE,height:MODE==='image'?null:SEL_H,collection:COLL||'Unsorted'});
+  try{const {job_id}=await post('/api/download',{url:CUR_URL,mode:MODE,height:SEL_H,collection:$('mcoll').value});
     JOB=job_id;startSaving()}
   catch(e){$('mrmsg').textContent=e.message}
   $('mdl').disabled=false};
@@ -2282,10 +1805,9 @@ function setRow(n,state,text){const el=$('mck'+n);el.className='ck st-'+state;
 function startSaving(){
   const p=INFO.platform||'';
   $('mstitle').textContent=INFO.title||'Untitled';
-  const both=MODE==='video'&&INFO&&INFO.image_count>0; // mixed carousel: clip + photo slides
-  $('msmeta').textContent=`${PLATFORM[p]||'Video'} · ${MODE==='audio'?'MP3':MODE==='image'?'JPG':both?'MP4 + JPG':'MP4'}${MODE==='video'&&SEL_H?' '+SEL_H+'p':''}`;
-  $('mck2l').textContent=MODE==='audio'?'Downloading audio':MODE==='image'?'Downloading images':'Downloading video';
-  $('mck3l').textContent=MODE==='audio'?'Converting to MP3':MODE==='image'?'Adding to library':both?'Saving video + photos':'Joining video and audio';
+  $('msmeta').textContent=`${PLATFORM[p]||'Video'} · ${MODE==='audio'?'MP3':'MP4'}${MODE==='video'&&SEL_H?' '+SEL_H+'p':''}`;
+  $('mck2l').textContent=MODE==='audio'?'Downloading audio':'Downloading video';
+  $('mck3l').textContent=MODE==='audio'?'Converting to MP3':'Joining video and audio';
   $('mck4l').textContent='Saved to '+(COLL||'Unsorted');
   setRow(2,'next','Next');setRow(3,'next','Next');setRow(4,'last','Last');
   $('mpct').textContent='0';$('mfill').style.width='0%';$('mbytes').textContent='0 MB of —';$('meta').textContent='';
@@ -2327,8 +1849,7 @@ loadLib();
 const params=new URLSearchParams(location.search);
 const pend=sessionStorage.getItem('rs_pending');
 if(pend){sessionStorage.removeItem('rs_pending');
-  try{const {url,info}=JSON.parse(pend);INFO=info;CUR_URL=url;
-    MODE=((INFO.platform||'')==='pinterest'&&(INFO.modes||[]).includes('image'))?'image':((INFO.modes||['video']).includes('video')?'video':'image');SEL_H='';
+  try{const {url,info}=JSON.parse(pend);INFO=info;CUR_URL=url;MODE='video';SEL_H='';
     openModal();renderReady();$('mform').style.display='none';$('mready').style.display=''}
   catch(e){openModal()}}
 else if(params.get('new')==='1')openModal();
@@ -2353,84 +1874,26 @@ def _wants_app():
     return bool(MOBILE_RE.search(ua))
 
 
-def base_url():
-    """Absolute origin of this request — https://host behind Render's proxy."""
-    return request.url_root.rstrip("/")
-
-
-# ---------------------------------------------------------------- seo
-@app.get("/robots.txt")
-def robots_txt():
-    body = (
-        "User-agent: *\n"
-        "Allow: /\n"
-        "Disallow: /api/\n"
-        "Disallow: /app\n\n"
-        f"Sitemap: {base_url()}/sitemap.xml\n"
-    )
-    return Response(body, mimetype="text/plain")
-
-
-@app.get("/sitemap.xml")
-def sitemap_xml():
-    urls = [
-        ("/", "daily", "1.0"),
-        ("/library", "weekly", "0.8"),
-    ]
-    rows = []
-    for path, freq, pri in urls:
-        rows.append(
-            "  <url><loc>%s%s</loc><changefreq>%s</changefreq>"
-            "<priority>%s</priority></url>" % (base_url(), path, freq, pri)
-        )
-    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
-           '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-           + "\n".join(rows) + "\n</urlset>\n")
-    return Response(xml, mimetype="application/xml")
-
-
-@app.get("/favicon.ico")
-def favicon():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.ico")
-    if not os.path.exists(path):
-        abort(404)
-    return send_file(path, mimetype="image/x-icon")
-
-
-@app.get("/og-image.png")
-def og_image():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "og-image.png")
-    if not os.path.exists(path):
-        abort(404)
-    resp = send_file(path, mimetype="image/png")
-    resp.headers["Cache-Control"] = "public, max-age=86400"
-    return resp
-
-
-def render_page(page, status=200):
-    """Fill the {{BASE}} placeholders (canonical/OG/sitemap URLs) and serve."""
-    html = page.replace("{{BASE}}", base_url())
-    return Response(html, status=status, mimetype="text/html",
-                    headers={"Vary": "User-Agent"})
-
-
 @app.get("/")
 def index():
     if _wants_app():
-        # Phones get the app UI, computers get the landing page. Tell crawlers
-        # the body varies by device so the two aren't seen as one thin page.
-        return render_page(PAGE_APP)
-    return render_page(PAGE_LANDING)
+        return Response(PAGE_APP, mimetype="text/html")
+    return Response(PAGE_LANDING, mimetype="text/html")
 
 
 @app.get("/app")
 def app_page():
-    return render_page(PAGE_APP)
+    return Response(PAGE_APP, mimetype="text/html")
+
+
+@app.get("/googleedb7a78efe60b6d9.html")
+def google_verification():
+    return Response("google-site-verification: googleedb7a78efe60b6d9.html", mimetype="text/plain")
 
 
 @app.get("/library")
 def library_page():
-    return render_page(PAGE_LIBRARY)
+    return Response(PAGE_LIBRARY, mimetype="text/html")
 
 
 if __name__ == "__main__":
