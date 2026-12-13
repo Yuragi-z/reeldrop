@@ -18,10 +18,25 @@ import time
 import uuid
 from urllib.parse import urlparse
 
-from flask import Flask, jsonify, request, send_file, abort, Response
+from flask import Flask, jsonify, request, send_file, abort, Response, session
 import yt_dlp
 
+# Optional: instaloader for Instagram (works without cookies for public content)
+try:
+    import instaloader
+    HAS_INSTALOADER = True
+except ImportError:
+    HAS_INSTALOADER = False
+
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", os.urandom(24).hex())
+
+
+def get_user_id():
+    """Get or create a unique user ID for library isolation."""
+    if "user_id" not in session:
+        session["user_id"] = uuid.uuid4().hex[:16]
+    return session["user_id"]
 DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 INDEX_FILE = os.path.join(DOWNLOAD_DIR, "index.json")
@@ -30,10 +45,6 @@ SEED_COLLECTIONS = ["Motion refs", "B-roll", "Sound and music", "Unsorted"]
 for _c in SEED_COLLECTIONS:
     os.makedirs(os.path.join(DOWNLOAD_DIR, _c), exist_ok=True)
 
-ALLOWED_HOSTS = (
-    "youtube.com", "youtu.be", "instagram.com",
-    "pinterest.com", "pin.it",
-)
 # Optional: path to a cookies.txt (needed for some private/age-gated/Instagram items)
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
 
@@ -41,14 +52,12 @@ jobs = {}  # job_id -> dict(status, percent, filename, error, title)
 
 
 def allowed(url: str) -> bool:
+    """Allow any http/https URL - user can download from any website."""
     try:
         p = urlparse(url)
     except Exception:
         return False
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return False
-    host = p.hostname.lower()
-    return any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS)
+    return p.scheme in ("http", "https") and bool(p.hostname)
 
 
 def platform_of(url: str) -> str:
@@ -70,11 +79,87 @@ def safe_collection(name) -> str:
     return name
 
 
-def base_opts():
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+def base_opts(browser="chrome"):
+    opts = {
+        "quiet": True, "no_warnings": True, "noplaylist": True,
+        "extractor_args": {"youtube": {"player_client": ["default", "android"]}},
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    }
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         opts["cookiefile"] = COOKIES_FILE
+    elif browser:
+        opts["cookiesfrombrowser"] = (browser, None, None, None)
     return opts
+
+
+def extract_with_fallback(ydl_opts_factory, url, download):
+    """Try extraction with browser cookies (trying each installed browser);
+    if all browser cookie attempts fail, retry without cookies."""
+    last_err = None
+    for browser in ("chrome", "firefox", "edge", "brave", "opera", "safari"):
+        try:
+            opts = ydl_opts_factory(browser)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=download)
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            cookie_errors = ("cookiesfrombrowser", "dpapi", "browser", "keyring",
+                             "decrypt", "could not copy", "no such file",
+                             "not found", "database", "could not find",
+                             "unsupported platform")
+            if any(k in msg for k in cookie_errors):
+                continue  # this browser unavailable — try next
+            # Content-level error (private post, empty response, etc.)
+            # Still try other browsers since a logged-in session may help
+            if "empty media response" in msg or "no video formats" in msg:
+                continue
+            raise
+    # No browser cookies worked — retry without any cookies
+    try:
+        opts = ydl_opts_factory(None)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=download)
+    except Exception as e:
+        # Prefer the content-level error over cookie errors
+        if last_err is not None:
+            last_msg = str(last_err).lower()
+            if ("empty media response" in last_msg or "no video formats" in last_msg
+                    or "private" in last_msg or "login" in last_msg):
+                raise last_err
+        raise
+
+
+def instagram_opts(browser="chrome"):
+    """Special options for Instagram - handles carousels, reels, stories."""
+    opts = base_opts(browser)
+    opts.update({
+        "noplaylist": False,  # Instagram carousels are playlists
+        "extract_flat": False,
+    })
+    return opts
+
+
+def pinterest_opts(browser="chrome"):
+    """Special options for Pinterest."""
+    opts = base_opts(browser)
+    opts.update({
+        "extractor_args": {"pinterest": {"quality": "best"}},
+    })
+    return opts
+
+
+def platform_opts(platform, browser="chrome"):
+    """Return the right opts for a platform."""
+    if platform == "instagram":
+        return instagram_opts(browser)
+    if platform == "pinterest":
+        return pinterest_opts(browser)
+    return base_opts(browser)
 
 
 # ---------------------------------------------------------------- library index
@@ -87,10 +172,14 @@ def index_read() -> list:
         return []
 
 
-def index_add(rec: dict):
+def index_add(rec: dict, user_id=None):
+    # NOTE: never call get_user_id() here — run_job executes in a background
+    # thread with no Flask request context, so session is unavailable.
+    # The caller (inside a request) must pass the user_id explicitly.
     try:
         with INDEX_LOCK:
             data = index_read()
+            rec["user_id"] = user_id or ""
             data.insert(0, rec)
             with open(INDEX_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
@@ -114,7 +203,219 @@ def dir_stats(path: str):
 
 def clean_err(e):
     msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
-    return msg.replace("ERROR: ", "")[:300]
+    msg = msg.replace("ERROR: ", "")
+    # Provide helpful messages for common errors
+    if "empty media response" in msg or "No video formats found" in msg:
+        if "instagram" in msg.lower():
+            return ("Instagram requires login cookies to download. "
+                    "Export cookies from your browser and set COOKIES_FILE, "
+                    "or try a public reel/video instead of a carousel.")
+        elif "pinterest" in msg.lower():
+            return ("This Pinterest pin has no video (it's an image pin). "
+                    "Use 'Frames' mode to download image pins, or try a video pin.")
+        return "No video found. The content may be private, an image-only post, or unavailable."
+    if "Private video" in msg or "Login required" in msg:
+        return "This content is private. Only public content can be downloaded."
+    if "Video unavailable" in msg:
+        return "This video is unavailable or has been removed."
+    if "Sign in to confirm" in msg:
+        return "This content requires login. Only public content can be downloaded."
+    if "DPAPI" in msg or "Could not copy" in msg or "cookiesfrombrowser" in msg:
+        return ("Could not read browser cookies. "
+                "Export cookies manually to a cookies.txt file and set COOKIES_FILE.")
+    return msg[:300]
+
+
+def fetch_image_fallback(url, out_dir):
+    """Fallback: download image directly from Pinterest/Instagram page HTML."""
+    import urllib.request
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    req = urllib.request.Request(url, headers=headers)
+    resp = urllib.request.urlopen(req, timeout=30)
+    html = resp.read().decode("utf-8", errors="ignore")
+
+    candidates = []
+    m = re.findall(r'property="og:image"[^>]*content="([^"]+)"', html)
+    candidates += m
+    m = re.findall(r'https://i\.pinimg\.com/[^"\s]+\.(?:jpg|jpeg|png|webp)[^"\s]*', html)
+    candidates += m
+    m = re.findall(r'https://[^"\s]*cdninstagram[^"\s]*\.(?:jpg|jpeg|png|webp)[^"\s]*', html)
+    candidates += m
+    m = re.findall(r'"display_url"\s*:\s*"([^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"', html)
+    candidates += m
+    m = re.findall(r'"url"\s*:\s*"(https://[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"', html)
+    candidates += m
+
+    good = []
+    for c in candidates:
+        c = c.replace("\\u002F", "/").replace("\\/", "/")
+        if any(x in c.lower() for x in ("logo", "icon", "favicon", "sprite", "avatar", "profile")):
+            continue
+        if "144x144" in c or "32x32" in c or "48x48" in c or "150x150" in c:
+            continue
+        good.append(c)
+
+    if not good:
+        raise RuntimeError("Could not find an image URL on this page.")
+
+    # Try to download the largest image by trying each candidate
+    # and keeping the biggest file
+    best_path = None
+    best_size = 0
+    best_fn = None
+    tried = set()
+    for img_url in good[:8]:  # try up to 8 candidates
+        if img_url in tried:
+            continue
+        tried.add(img_url)
+        ext = "jpg"
+        for e in ("png", "webp", "jpeg"):
+            if f".{e}" in img_url.lower():
+                ext = e
+                break
+        filename = f"image.{ext}"
+        path = os.path.join(out_dir, filename)
+        try:
+            img_req = urllib.request.Request(img_url, headers=headers)
+            img_data = urllib.request.urlopen(img_req, timeout=20).read()
+            if len(img_data) > best_size and len(img_data) > 1000:  # at least 1KB
+                # Remove previous best if any (but not if it's the same path we're about to overwrite)
+                if best_path and best_path != path and os.path.exists(best_path):
+                    os.remove(best_path)
+                with open(path, "wb") as f:
+                    f.write(img_data)
+                best_path = path
+                best_size = len(img_data)
+                best_fn = filename
+            else:
+                # Too small — only remove if it isn't the current best file
+                if path != best_path and os.path.exists(path):
+                    os.remove(path)
+        except Exception:
+            # Only clean up if this path isn't the current best
+            if path != best_path and os.path.exists(path):
+                os.remove(path)
+            continue
+
+    if not best_fn:
+        raise RuntimeError("Could not download a valid image.")
+    return best_fn
+
+
+def instaloader_download(url, out_dir, mode="video"):
+    """Download Instagram content using instaloader (works without cookies)."""
+    if not HAS_INSTALOADER:
+        raise RuntimeError("instaloader not installed.")
+    import urllib.request
+
+    # Extract shortcode from URL
+    m = re.search(r'instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)', url)
+    if not m:
+        raise RuntimeError("Not a valid Instagram post URL.")
+    shortcode = m.group(1)
+
+    L = instaloader.Instaloader(
+        quiet=True,
+        download_video_thumbnails=False,
+        save_metadata=False,
+        compress_json=False,
+        download_pictures=False,
+        download_videos=False,
+    )
+    post = instaloader.Post.from_shortcode(L.context, shortcode)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+
+    downloaded = []
+
+    if post.is_sidecar:
+        # Carousel - download all items
+        for i, node in enumerate(post.get_sidecar_nodes()):
+            if node.is_video and node.video_url:
+                media_url = node.video_url
+                ext = "mp4"
+            elif node.display_url:
+                media_url = node.display_url
+                ext = "jpg"
+            else:
+                continue
+            fn = f"slide_{i+1}.{ext}"
+            path = os.path.join(out_dir, fn)
+            req = urllib.request.Request(media_url, headers=headers)
+            data = urllib.request.urlopen(req, timeout=60).read()
+            with open(path, "wb") as f:
+                f.write(data)
+            downloaded.append(fn)
+    elif post.is_video and post.video_url:
+        # Single video
+        fn = f"video.mp4"
+        path = os.path.join(out_dir, fn)
+        req = urllib.request.Request(post.video_url, headers=headers)
+        data = urllib.request.urlopen(req, timeout=120).read()
+        with open(path, "wb") as f:
+            f.write(data)
+        downloaded.append(fn)
+    elif post.url:
+        # Single image
+        fn = f"image.jpg"
+        path = os.path.join(out_dir, fn)
+        req = urllib.request.Request(post.url, headers=headers)
+        data = urllib.request.urlopen(req, timeout=60).read()
+        with open(path, "wb") as f:
+            f.write(data)
+        downloaded.append(fn)
+
+    if not downloaded:
+        raise RuntimeError("No media found in this Instagram post.")
+
+    return {
+        "files": downloaded,
+        "title": (post.caption or "")[:80] or shortcode,
+        "is_video": post.is_video,
+        "is_carousel": post.is_sidecar,
+        "thumb": post.url if not post.is_video else None,
+    }
+
+
+def instaloader_info(url):
+    """Get Instagram post info using instaloader."""
+    if not HAS_INSTALOADER:
+        raise RuntimeError("instaloader not installed.")
+
+    m = re.search(r'instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)', url)
+    if not m:
+        raise RuntimeError("Not a valid Instagram post URL.")
+    shortcode = m.group(1)
+
+    L = instaloader.Instaloader(
+        quiet=True,
+        download_video_thumbnails=False,
+        save_metadata=False,
+        compress_json=False,
+        download_pictures=False,
+        download_videos=False,
+    )
+    post = instaloader.Post.from_shortcode(L.context, shortcode)
+
+    return {
+        "title": (post.caption or "")[:80] or shortcode,
+        "thumbnail": post.url,
+        "uploader": post.owner_username,
+        "duration": None,
+        "heights": [720, 480, 360] if post.is_video else [],
+        "sizes": {},
+        "audio_size": 0,
+        "platform": "instagram",
+        "is_carousel": post.is_sidecar,
+        "is_video": post.is_video,
+        "count": len(post.get_sidecar_nodes()) if post.is_sidecar else 1,
+    }
 
 
 # ---------------------------------------------------------------------- api
@@ -122,11 +423,113 @@ def clean_err(e):
 def info():
     url = (request.json or {}).get("url", "").strip()
     if not allowed(url):
-        return jsonify(error="Please paste a YouTube, Instagram or Pinterest link."), 400
+        return jsonify(error="Please paste a valid video link."), 400
     try:
-        with yt_dlp.YoutubeDL(base_opts()) as ydl:
-            d = ydl.extract_info(url, download=False)
+        platform = platform_of(url)
+        try:
+            d = extract_with_fallback(
+                lambda bc: platform_opts(platform, bc), url, download=False)
+        except Exception as extract_err:
+            err_msg = str(extract_err)
+            # Image-only content (Pinterest image pin, Instagram photo)
+            if "No video formats found" in err_msg or "empty media response" in err_msg:
+                # Try to get thumbnail via a lighter extraction
+                try:
+                    lite_opts = {"quiet": True, "no_warnings": True, "skip_download": True}
+                    if COOKIES_FILE and os.path.exists(COOKIES_FILE):
+                        lite_opts["cookiefile"] = COOKIES_FILE
+                    with yt_dlp.YoutubeDL(lite_opts) as ydl2:
+                        d2 = ydl2.extract_info(url, download=False)
+                    thumb = d2.get("thumbnail")
+                    if thumb:
+                        return jsonify(
+                            title=d2.get("title") or "Image",
+                            thumbnail=thumb,
+                            uploader=d2.get("uploader"),
+                            duration=None,
+                            heights=[],
+                            sizes={},
+                            audio_size=0,
+                            platform=platform,
+                            is_image=True,
+                        )
+                except Exception:
+                    pass
+                # Try instaloader for Instagram (works without cookies)
+                if platform == "instagram" and HAS_INSTALOADER:
+                    try:
+                        info_data = instaloader_info(url)
+                        return jsonify(**info_data)
+                    except Exception as ig_err:
+                        return jsonify(error=(
+                            f"Could not access this Instagram post: {str(ig_err)[:150]}. "
+                            "The post may be private."
+                        )), 400
+                if platform == "instagram":
+                    return jsonify(error=(
+                        "Instagram requires login to access this post. "
+                        "Export your browser cookies to a cookies.txt file "
+                        "and set the COOKIES_FILE environment variable."
+                    )), 400
+                return jsonify(error="This is an image-only pin. "
+                                     "Use Frames mode to download it."), 400
+            raise
+        # Handle playlists (Instagram carousels)
+        if d and d.get("_type") == "playlist":
+            entries = d.get("entries", [])
+            if not entries:
+                return jsonify(error="No content found in this post."), 400
+            # Use first entry for info
+            first = entries[0]
+            heights = sorted({f["height"] for f in first.get("formats", []) if f.get("height")}, reverse=True)
+            sizes, audio_size = {}, 0
+            for f in first.get("formats") or []:
+                sz = f.get("filesize") or f.get("filesize_approx") or 0
+                if not sz:
+                    continue
+                if f.get("height"):
+                    sizes[f["height"]] = max(sizes.get(f["height"], 0), sz)
+                if f.get("vcodec") in (None, "none"):
+                    audio_size = max(audio_size, sz)
+            return jsonify(
+                title=d.get("title") or "Carousel",
+                thumbnail=d.get("thumbnail") or first.get("thumbnail"),
+                uploader=d.get("uploader") or first.get("uploader"),
+                duration=first.get("duration"),
+                heights=heights,
+                sizes={str(k): v for k, v in sizes.items()},
+                audio_size=audio_size,
+                platform=platform_of(url),
+                is_carousel=True,
+                count=len(entries),
+            )
+        
         heights = sorted({f["height"] for f in d.get("formats", []) if f.get("height")}, reverse=True)
+        
+        # If no video formats, check if there's a thumbnail (image-only content)
+        if not heights and not d.get("formats"):
+            thumb = d.get("thumbnail")
+            if thumb:
+                return jsonify(
+                    title=d.get("title") or "Image",
+                    thumbnail=thumb,
+                    uploader=d.get("uploader"),
+                    duration=None,
+                    heights=[],
+                    sizes={},
+                    audio_size=0,
+                    platform=platform_of(url),
+                    is_image=True,
+                )
+            if platform_of(url) == "instagram":
+                return jsonify(error=(
+                    "Instagram requires login to access this post. "
+                    "Export your browser cookies to a cookies.txt file "
+                    "and set the COOKIES_FILE environment variable."
+                )), 400
+            return jsonify(error="No downloadable content found. "
+                                 "The content may be private or require login."), 400
+        
         sizes, audio_size = {}, 0
         for f in d.get("formats") or []:
             sz = f.get("filesize") or f.get("filesize_approx") or 0
@@ -152,6 +555,7 @@ def info():
 
 def run_job(job_id, url, mode, height, collection=""):
     job = jobs[job_id]
+    uid = job.get("user_id") or ""  # set by /api/download inside request context
     base = DOWNLOAD_DIR if not collection else os.path.join(DOWNLOAD_DIR, collection)
     out_dir = os.path.join(base, job_id)
     os.makedirs(out_dir, exist_ok=True)
@@ -168,55 +572,207 @@ def run_job(job_id, url, mode, height, collection=""):
             job["percent"] = 100
             job["status"] = "processing"
 
-    opts = base_opts()
-    opts.update({
-        "outtmpl": os.path.join(out_dir, "%(title).80B [%(id)s].%(ext)s"),
-        "progress_hooks": [hook],
-        "restrictfilenames": False,
-        "windowsfilenames": True,
-    })
-    if mode == "audio":
-        opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [{
-            "key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192",
-        }]
-    elif mode == "frames":
-        opts["format"] = "best"
-        opts["merge_output_format"] = "jpg"
-    else:
-        h = f"[height<={height}]" if height else ""
-        opts["format"] = f"bestvideo{h}+bestaudio/best{h}/best"
-        opts["merge_output_format"] = "mp4"
+    platform = platform_of(url)
 
     try:
         job["status"] = "downloading"
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            d = ydl.extract_info(url, download=True)
-            job["title"] = d.get("title")
-        files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
-        if not files:
-            raise RuntimeError("Nothing was downloaded.")
-        job["filename"] = files[0]
-        job["status"] = "done"
-        path = os.path.join(out_dir, files[0])
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            size = 0
-        index_add({
-            "job_id": job_id,
-            "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
-            "title": job.get("title") or files[0],
-            "url": url,
-            "platform": platform_of(url),
-            "mode": mode,
-            "height": height,
-            "collection": collection or "Unsorted",
-            "size": size,
-            "thumb": (d or {}).get("thumbnail"),
-            "ts": int(time.time()),
-        })
+        # Build opts factory that includes output template and progress hooks
+        def make_opts(bc):
+            o = platform_opts(platform, bc)
+            o.update({
+                "outtmpl": os.path.join(out_dir, "%(title).80B [%(id)s].%(ext)s"),
+                "progress_hooks": [hook],
+                "restrictfilenames": False,
+                "windowsfilenames": True,
+            })
+            # Apply format mode
+            if mode == "audio":
+                o["format"] = "bestaudio/best"
+                o["postprocessors"] = [{
+                    "key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192",
+                }]
+            elif mode == "frames":
+                o["format"] = "best"
+                o["merge_output_format"] = "jpg"
+            else:
+                hh = f"[height<={height}]" if height else ""
+                if platform == "instagram":
+                    o["format"] = f"bestvideo{hh}+bestaudio/best{hh}/best/best"
+                else:
+                    o["format"] = f"bestvideo{hh}+bestaudio/best{hh}/best"
+                o["merge_output_format"] = "mp4"
+            return o
+        d = extract_with_fallback(make_opts, url, download=True)
+        job["title"] = d.get("title")
+        
+        # Handle playlists (Instagram carousels return multiple entries)
+        if d and d.get("_type") == "playlist":
+            entries = d.get("entries", [])
+            if not entries:
+                raise RuntimeError("Empty playlist.")
+            # Download all entries
+            files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
+            if not files:
+                raise RuntimeError("Nothing was downloaded.")
+            job["filename"] = files[0]
+            job["status"] = "done"
+            # Add all files to library
+            total_size = 0
+            for fn in files:
+                path = os.path.join(out_dir, fn)
+                try:
+                    sz = os.path.getsize(path)
+                    total_size += sz
+                except OSError:
+                    sz = 0
+                index_add({
+                    "job_id": job_id,
+                    "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+                    "title": f"{d.get('title', 'Carousel')} - {fn}",
+                    "url": url,
+                    "platform": platform_of(url),
+                    "mode": mode,
+                    "height": height,
+                    "collection": collection or "Unsorted",
+                    "size": sz,
+                    "thumb": (d or {}).get("thumbnail"),
+                    "ts": int(time.time()),
+                }, user_id=uid)
+        else:
+            # Single video
+            files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
+            if not files:
+                raise RuntimeError("Nothing was downloaded.")
+            job["filename"] = files[0]
+            job["status"] = "done"
+            path = os.path.join(out_dir, files[0])
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+            index_add({
+                "job_id": job_id,
+                "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+                "title": job.get("title") or files[0],
+                "url": url,
+                "platform": platform_of(url),
+                "mode": mode,
+                "height": height,
+                "collection": collection or "Unsorted",
+                "size": size,
+                "thumb": (d or {}).get("thumbnail"),
+                "ts": int(time.time()),
+            }, user_id=uid)
     except Exception as e:
+        err_msg = str(e)
+        # If "No video formats found" and mode was video, retry as frames (image download)
+        if ("No video formats found" in err_msg or "empty media response" in err_msg) and mode != "frames":
+            try:
+                job["status"] = "downloading"
+                job["percent"] = 0
+                def make_img_opts(bc):
+                    o = platform_opts(platform, bc)
+                    o.update({
+                        "outtmpl": os.path.join(out_dir, "%(title).80B [%(id)s].%(ext)s"),
+                        "progress_hooks": [hook],
+                        "restrictfilenames": False,
+                        "windowsfilenames": True,
+                        "format": "best",
+                    })
+                    return o
+                d2 = extract_with_fallback(make_img_opts, url, download=True)
+                job["title"] = d2.get("title") or job.get("title")
+                files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
+                if files:
+                    job["filename"] = files[0]
+                    job["status"] = "done"
+                    for fn in files:
+                        path = os.path.join(out_dir, fn)
+                        try:
+                            sz = os.path.getsize(path)
+                        except OSError:
+                            sz = 0
+                        index_add({
+                            "job_id": job_id,
+                            "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+                            "title": job.get("title") or fn,
+                            "url": url,
+                            "platform": platform_of(url),
+                            "mode": "frames",
+                            "height": height,
+                            "collection": collection or "Unsorted",
+                            "size": sz,
+                            "thumb": (d2 or {}).get("thumbnail"),
+                            "ts": int(time.time()),
+                        }, user_id=uid)
+                    return
+            except Exception:
+                pass  # fall through to instaloader / image fallback below
+        # Instagram fallback: use instaloader (works without cookies)
+        if platform == "instagram" and HAS_INSTALOADER and (
+                "No video formats found" in err_msg or "empty media response" in err_msg):
+            try:
+                job["status"] = "downloading"
+                job["percent"] = 30
+                result = instaloader_download(url, out_dir, mode)
+                job["title"] = result["title"]
+                job["percent"] = 90
+                files = result["files"]
+                job["filename"] = files[0]
+                job["status"] = "done"
+                job["percent"] = 100
+                for fn in files:
+                    path = os.path.join(out_dir, fn)
+                    try:
+                        sz = os.path.getsize(path)
+                    except OSError:
+                        sz = 0
+                    index_add({
+                        "job_id": job_id,
+                        "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+                        "title": f"{result['title']} - {fn}" if len(files) > 1 else result["title"],
+                        "url": url,
+                        "platform": "instagram",
+                        "mode": mode,
+                        "height": height,
+                        "collection": collection or "Unsorted",
+                        "size": sz,
+                        "thumb": result.get("thumb"),
+                        "ts": int(time.time()),
+                    }, user_id=uid)
+                return
+            except Exception:
+                pass  # fall through to image fallback below
+        # Last resort: raw HTTP image download (Pinterest image pins, etc.)
+        if "No video formats found" in err_msg or "empty media response" in err_msg:
+            try:
+                job["status"] = "downloading"
+                job["percent"] = 50
+                fn = fetch_image_fallback(url, out_dir)
+                job["filename"] = fn
+                job["status"] = "done"
+                job["percent"] = 100
+                path = os.path.join(out_dir, fn)
+                try:
+                    sz = os.path.getsize(path)
+                except OSError:
+                    sz = 0
+                index_add({
+                    "job_id": job_id,
+                    "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+                    "title": job.get("title") or fn,
+                    "url": url,
+                    "platform": platform_of(url),
+                    "mode": "frames",
+                    "height": height,
+                    "collection": collection or "Unsorted",
+                    "size": sz,
+                    "thumb": None,
+                    "ts": int(time.time()),
+                }, user_id=uid)
+                return
+            except Exception:
+                pass  # fall through to original error
         job["status"] = "error"
         job["error"] = clean_err(e)
 
@@ -229,7 +785,7 @@ def download():
     height = data.get("height")
     collection = safe_collection(data.get("collection"))
     if not allowed(url):
-        return jsonify(error="Unsupported link."), 400
+        return jsonify(error="Please enter a valid video URL."), 400
     if mode not in ("video", "audio", "frames"):
         return jsonify(error="Bad mode."), 400
     try:
@@ -240,6 +796,7 @@ def download():
     jobs[job_id] = {
         "status": "queued", "percent": 0, "mode": mode, "height": height,
         "collection": collection or "Unsorted", "url": url, "created": time.time(),
+        "user_id": get_user_id(),
     }
     threading.Thread(target=run_job, args=(job_id, url, mode, height, collection), daemon=True).start()
     return jsonify(job_id=job_id)
@@ -250,13 +807,20 @@ def progress(job_id):
     job = jobs.get(job_id)
     if not job:
         abort(404)
+    # Strict ownership check
+    if job.get("user_id") != get_user_id():
+        abort(403)
     return jsonify(job)
 
 
 @app.get("/api/file/<job_id>")
 def get_file(job_id):
+    user_id = get_user_id()
     job = jobs.get(job_id)
     if job and job.get("status") == "done" and job.get("filename"):
+        # Strict ownership check
+        if job.get("user_id") != user_id:
+            abort(403)
         out_dir = job.get("dir") or os.path.join(DOWNLOAD_DIR, job_id)
         path = os.path.join(out_dir, job["filename"])
         if os.path.isfile(path):
@@ -264,23 +828,21 @@ def get_file(job_id):
     # fall back to the saved library index (files survive server restarts)
     for rec in index_read():
         if rec.get("job_id") == job_id:
+            # Strict ownership check
+            if rec.get("user_id") != user_id:
+                continue
             path = os.path.join(DOWNLOAD_DIR, rec.get("file", ""))
             if os.path.isfile(path):
                 return send_file(path, as_attachment=True,
                                  download_name=os.path.basename(path))
-    # last resort: a folder named like this job that contains a file
-    if re.fullmatch(r"[0-9a-f]{12}", job_id):
-        for root, _dirs, files in os.walk(DOWNLOAD_DIR):
-            if os.path.basename(root) == job_id:
-                for fn in files:
-                    if not fn.endswith((".part", ".ytdl")) and fn != "index.json":
-                        path = os.path.join(root, fn)
-                        return send_file(path, as_attachment=True, download_name=fn)
+    # NOTE: no anonymous filesystem fallback here — files without an index
+    # record have no owner and must not be served to anyone.
     abort(404)
 
 
 @app.get("/api/library")
 def library():
+    user_id = get_user_id()
     idx = {r.get("job_id"): r for r in index_read()}
     items = []
     for root, _dirs, files in os.walk(DOWNLOAD_DIR):
@@ -294,6 +856,10 @@ def library():
                 continue
             job_id = os.path.basename(os.path.dirname(path))
             rec = idx.get(job_id, {})
+            # Only include items belonging to this user (strict: records
+            # without a user_id are orphaned/legacy and visible to nobody)
+            if rec.get("user_id") != user_id:
+                continue
             ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
             items.append({
                 "id": job_id,
@@ -321,55 +887,38 @@ def library():
 
 @app.get("/api/collections")
 def collections():
+    user_id = get_user_id()
+    # Count ONLY this user's files, grouped by their saved collection.
+    # The index is the source of truth — never walk shared folders, or one
+    # user's files would be counted into another user's collections.
+    counts = {}
+    for r in index_read():
+        if r.get("user_id") != user_id:
+            continue
+        name = r.get("collection") or "Unsorted"
+        c, s = counts.get(name, (0, 0))
+        counts[name] = (c + 1, s + int(r.get("size", 0) or 0))
     out = []
-    job_dirs, other_dirs = [], []
-    root_files = []
-    try:
-        entries = os.listdir(DOWNLOAD_DIR)
-    except OSError:
-        entries = []
-    for name in entries:
-        path = os.path.join(DOWNLOAD_DIR, name)
-        if not os.path.isdir(path):
-            if name != "index.json" and not name.endswith((".part", ".ytdl")):
-                try:
-                    root_files.append(os.path.getsize(path))
-                except OSError:
-                    pass
-            continue
-        if re.fullmatch(r"[0-9a-f]{12}", name):
-            job_dirs.append(path)
-        else:
-            other_dirs.append(name)
-    uns_count, uns_size = len(root_files), sum(root_files)
-    for jd in job_dirs:
-        c, s = dir_stats(jd)
-        uns_count += c
-        uns_size += s
-    if "Unsorted" in other_dirs:
-        c, s = dir_stats(os.path.join(DOWNLOAD_DIR, "Unsorted"))
-        uns_count += c
-        uns_size += s
-    seen = {"Unsorted"}
+    seen = set()
     for name in SEED_COLLECTIONS:
-        if name == "Unsorted":
-            out.append({"name": "Unsorted", "count": uns_count, "size": uns_size})
-        else:
-            c, s = dir_stats(os.path.join(DOWNLOAD_DIR, name))
-            out.append({"name": name, "count": c, "size": s})
+        c, s = counts.get(name, (0, 0))
+        out.append({"name": name, "count": c, "size": s})
         seen.add(name)
-    for name in sorted(other_dirs):
-        if name in seen:
-            continue
-        c, s = dir_stats(os.path.join(DOWNLOAD_DIR, name))
+    # Custom collections this user has actually saved into
+    for name in sorted(n for n in counts if n not in seen):
+        c, s = counts[name]
         out.append({"name": name, "count": c, "size": s})
     return jsonify(collections=out)
 
 
 @app.get("/api/jobs")
 def jobs_list():
+    user_id = get_user_id()
     items = []
     for jid, j in jobs.items():
+        # Strict: only include jobs belonging to this user
+        if j.get("user_id") != user_id:
+            continue
         items.append({
             "job_id": jid,
             "status": j.get("status"),
@@ -394,7 +943,12 @@ def settings():
         ver = _v.__version__
     except Exception:
         ver = "unknown"
-    _count, _size = dir_stats(DOWNLOAD_DIR)
+    # Only show this user's stats
+    user_id = get_user_id()
+    idx = index_read()
+    user_items = [r for r in idx if r.get("user_id") == user_id]
+    _count = len(user_items)
+    _size = sum(r.get("size", 0) for r in user_items)
     return jsonify(
         ytdlp=ver,
         ffmpeg=bool(shutil.which("ffmpeg")),
