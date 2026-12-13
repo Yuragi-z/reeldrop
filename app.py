@@ -13,10 +13,22 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
+import urllib.parse
+import urllib.request
 from urllib.parse import urlparse
+
+# Windows consoles use cp1252 — a title with an emoji (or an error message
+# containing one) would otherwise crash a request with UnicodeEncodeError.
+if os.name == "nt":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 from flask import Flask, jsonify, request, send_file, abort, Response, session
 import yt_dlp
@@ -79,15 +91,61 @@ def safe_collection(name) -> str:
     return name
 
 
-def base_opts(browser="chrome"):
+# YouTube player-client variants. Server IPs (Render) often get
+# "Sign in to confirm you're not a bot" from the web player — the android
+# and tv clients usually avoid that, so we try several combos in order.
+_YT_CLIENT_VARIANTS = (
+    ("default", "android"),
+    ("android",),
+    ("tv", "android"),
+    ("default",),
+)
+
+BROWSERS = ("chrome", "firefox", "edge", "brave", "opera", "safari")
+
+
+def _browser_profiles_exist():
+    """True if an installed browser profile might exist on this machine.
+    On a server (Render Linux) there are none — skip cookie attempts so we
+    don't waste time or spam logs with 'could not find cookies database'."""
+    home = os.path.expanduser("~")
+    if os.name == "nt":
+        la = os.environ.get("LOCALAPPDATA", "")
+        ro = os.environ.get("APPDATA", "")
+        candidates = [
+            os.path.join(la, "Google", "Chrome", "User Data"),
+            os.path.join(la, "Google", "Chrome SxS", "User Data"),
+            os.path.join(la, "Microsoft", "Edge", "User Data"),
+            os.path.join(la, "BraveSoftware", "Brave-Browser", "User Data"),
+            os.path.join(ro, "Mozilla", "Firefox", "Profiles"),
+            os.path.join(ro, "Opera Software", "Opera Stable"),
+        ]
+    elif sys.platform == "darwin":
+        candidates = [
+            os.path.join(home, "Library", "Application Support", "Google", "Chrome"),
+            os.path.join(home, "Library", "Application Support", "Firefox"),
+            os.path.join(home, "Library", "Application Support", "Microsoft Edge"),
+            os.path.join(home, "Library", "Application Support", "BraveSoftware", "Brave-Browser"),
+            os.path.join(home, "Library", "Application Support", "Opera"),
+        ]
+    else:  # linux (incl. Render)
+        candidates = [
+            os.path.join(home, ".config", "google-chrome"),
+            os.path.join(home, ".config", "chromium"),
+            os.path.join(home, ".config", "microsoft-edge"),
+            os.path.join(home, ".config", "BraveSoftware", "Brave-Browser"),
+            os.path.join(home, ".mozilla", "firefox"),
+            os.path.join(home, ".config", "opera"),
+        ]
+    return any(os.path.isdir(p) for p in candidates)
+
+
+def base_opts(browser="chrome", variant=0):
     opts = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
-        "extractor_args": {"youtube": {"player_client": ["default", "android"]}},
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
+        "extractor_args": {"youtube": {
+            "player_client": list(_YT_CLIENT_VARIANTS[variant % len(_YT_CLIENT_VARIANTS)]),
+        }},
     }
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         opts["cookiefile"] = COOKIES_FILE
@@ -96,47 +154,58 @@ def base_opts(browser="chrome"):
     return opts
 
 
-def extract_with_fallback(ydl_opts_factory, url, download):
-    """Try extraction with browser cookies (trying each installed browser);
-    if all browser cookie attempts fail, retry without cookies."""
-    last_err = None
-    for browser in ("chrome", "firefox", "edge", "brave", "opera", "safari"):
+# Errors that describe the content itself (private, blocked, rate-limited) —
+# these are the ones worth reporting if every attempt fails.
+_CONTENT_ERR_KEYS = (
+    "empty media response", "no video formats", "private", "sign in",
+    "login", "rate-limit", "rate limit", "unavailable", "not available",
+    "removed", "confirm your age", "not a bot", "checkpoint",
+)
+
+
+def _attempt_factories(ydl_opts_factory, platform):
+    """Build the ordered list of extraction attempts for a platform.
+    factory(browser, variant) -> opts. browser=None means no browser cookies."""
+    # If a cookies.txt is configured it applies to every attempt anyway,
+    # so don't bother trying each browser as well.
+    use_browser_cookies = _browser_profiles_exist() and not (
+        COOKIES_FILE and os.path.exists(COOKIES_FILE))
+    variants = len(_YT_CLIENT_VARIANTS) if platform == "youtube" else 1
+    no_cookie = [lambda v=v: ydl_opts_factory(None, v) for v in range(variants)]
+    cookie = []
+    if use_browser_cookies:
+        cookie = [lambda b=b: ydl_opts_factory(b, 0) for b in BROWSERS]
+    if platform == "youtube":
+        # Browser cookies are the usual cause of YouTube's
+        # "sign in to confirm" — try cookie-less first, cookies last.
+        return no_cookie + cookie
+    # Instagram/Pinterest: a logged-in session avoids anonymous rate-limits,
+    # so try cookies first, then anonymous.
+    return cookie + no_cookie
+
+
+def extract_with_fallback(ydl_opts_factory, url, download, platform=""):
+    """Try every extraction strategy and return the first success.
+    Never aborts on the first content error — a later attempt may succeed
+    (e.g. YouTube bot-check with cookies, then works without them).
+    If everything fails, raise the most meaningful error."""
+    errors = []
+    for make in _attempt_factories(ydl_opts_factory, platform):
         try:
-            opts = ydl_opts_factory(browser)
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with yt_dlp.YoutubeDL(make()) as ydl:
                 return ydl.extract_info(url, download=download)
         except Exception as e:
-            last_err = e
-            msg = str(e).lower()
-            cookie_errors = ("cookiesfrombrowser", "dpapi", "browser", "keyring",
-                             "decrypt", "could not copy", "no such file",
-                             "not found", "database", "could not find",
-                             "unsupported platform")
-            if any(k in msg for k in cookie_errors):
-                continue  # this browser unavailable — try next
-            # Content-level error (private post, empty response, etc.)
-            # Still try other browsers since a logged-in session may help
-            if "empty media response" in msg or "no video formats" in msg:
-                continue
-            raise
-    # No browser cookies worked — retry without any cookies
-    try:
-        opts = ydl_opts_factory(None)
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=download)
-    except Exception as e:
-        # Prefer the content-level error over cookie errors
-        if last_err is not None:
-            last_msg = str(last_err).lower()
-            if ("empty media response" in last_msg or "no video formats" in last_msg
-                    or "private" in last_msg or "login" in last_msg):
-                raise last_err
-        raise
+            errors.append(e)
+            continue
+    if not errors:
+        raise RuntimeError("Extraction failed.")
+    content = [e for e in errors if any(k in str(e).lower() for k in _CONTENT_ERR_KEYS)]
+    raise (content[-1] if content else errors[-1])
 
 
-def instagram_opts(browser="chrome"):
+def instagram_opts(browser="chrome", variant=0):
     """Special options for Instagram - handles carousels, reels, stories."""
-    opts = base_opts(browser)
+    opts = base_opts(browser, variant)
     opts.update({
         "noplaylist": False,  # Instagram carousels are playlists
         "extract_flat": False,
@@ -144,22 +213,22 @@ def instagram_opts(browser="chrome"):
     return opts
 
 
-def pinterest_opts(browser="chrome"):
+def pinterest_opts(browser="chrome", variant=0):
     """Special options for Pinterest."""
-    opts = base_opts(browser)
+    opts = base_opts(browser, variant)
     opts.update({
         "extractor_args": {"pinterest": {"quality": "best"}},
     })
     return opts
 
 
-def platform_opts(platform, browser="chrome"):
+def platform_opts(platform, browser="chrome", variant=0):
     """Return the right opts for a platform."""
     if platform == "instagram":
-        return instagram_opts(browser)
+        return instagram_opts(browser, variant)
     if platform == "pinterest":
-        return pinterest_opts(browser)
-    return base_opts(browser)
+        return pinterest_opts(browser, variant)
+    return base_opts(browser, variant)
 
 
 # ---------------------------------------------------------------- library index
@@ -204,22 +273,33 @@ def dir_stats(path: str):
 def clean_err(e):
     msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
     msg = msg.replace("ERROR: ", "")
+    low = msg.lower()
+    # Instagram anonymous rate-limit (per-IP, resets after a while)
+    if "rate-limit" in low or "rate limit" in low or "exceeded the rate" in low:
+        return ("Instagram is rate-limiting anonymous downloads from this "
+                "server right now. Wait a few minutes and retry — public "
+                "reels do work. For reliable access add a cookies.txt "
+                "(COOKIES_FILE).")
+    # YouTube bot-check from a server IP
+    if "sign in to confirm" in low or "not a bot" in low:
+        if "youtube" in low or "[youtube]" in low:
+            return ("YouTube is bot-checking this server. Retry in a minute — "
+                    "if it keeps failing, the video may be age-restricted.")
+        return "This content requires login. Only public content can be downloaded."
     # Provide helpful messages for common errors
     if "empty media response" in msg or "No video formats found" in msg:
-        if "instagram" in msg.lower():
+        if "instagram" in low:
             return ("Instagram requires login cookies to download. "
                     "Export cookies from your browser and set COOKIES_FILE, "
                     "or try a public reel/video instead of a carousel.")
-        elif "pinterest" in msg.lower():
+        elif "pinterest" in low:
             return ("This Pinterest pin has no video (it's an image pin). "
-                    "Use 'Frames' mode to download image pins, or try a video pin.")
+                    "It will download as frames — press Download.")
         return "No video found. The content may be private, an image-only post, or unavailable."
     if "Private video" in msg or "Login required" in msg:
         return "This content is private. Only public content can be downloaded."
     if "Video unavailable" in msg:
         return "This video is unavailable or has been removed."
-    if "Sign in to confirm" in msg:
-        return "This content requires login. Only public content can be downloaded."
     if "DPAPI" in msg or "Could not copy" in msg or "cookiesfrombrowser" in msg:
         return ("Could not read browser cookies. "
                 "Export cookies manually to a cookies.txt file and set COOKIES_FILE.")
@@ -305,6 +385,201 @@ def fetch_image_fallback(url, out_dir):
     return best_fn
 
 
+# ---------------------------------------------------------------------------
+# Pinterest: yt-dlp only understands video pins; image pins and multi-image
+# slides pins fail with "No video formats found". Pinterest's own PinResource
+# JSON API (the same one yt-dlp uses for metadata) contains videos AND every
+# carousel slide, so we parse it directly.
+# ---------------------------------------------------------------------------
+
+def _pin_id_of(url):
+    m = re.search(r"/pin/(?:[\w-]+--)?(\d+)", url)
+    if m:
+        return m.group(1)
+    # pin.it short link — the page contains the canonical pin URL
+    if "pin.it" in url:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"})
+        resp = urllib.request.urlopen(req, timeout=25)
+        body = resp.read().decode("utf-8", errors="ignore")
+        for candidate in (resp.geturl(), body):
+            m = re.search(r"/pin/(?:[\w-]+--)?(\d+)", candidate)
+            if m:
+                return m.group(1)
+    return None
+
+
+def pinterest_pin_data(url):
+    """Fetch the raw PinResource JSON for a pin URL (works anonymously)."""
+    pin_id = _pin_id_of(url)
+    if not pin_id:
+        raise RuntimeError("Could not find the Pinterest pin ID.")
+    query = urllib.parse.urlencode({"data": json.dumps({
+        "options": {"field_set_key": "unauth_react_main_pin", "id": pin_id}})})
+    req = urllib.request.Request(
+        f"https://www.pinterest.com/resource/PinResource/get/?{query}",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "X-Pinterest-PWS-Handler": "www/[username].js",
+            "Accept": "application/json",
+        })
+    resp = urllib.request.urlopen(req, timeout=25)
+    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    pin = (data.get("resource_response") or {}).get("data") or {}
+    if not pin:
+        raise RuntimeError("Pinterest returned no data for this pin.")
+    return pin
+
+
+def _best_image_url(images):
+    """Pick the highest-quality URL from a Pinterest 'images' size map."""
+    if not isinstance(images, dict):
+        return None
+    for key in ("orig", "originals", "736x", "564x", "474x"):
+        v = images.get(key)
+        if isinstance(v, dict) and v.get("url"):
+            return v["url"]
+    best, best_px = None, -1
+    for v in images.values():
+        if isinstance(v, dict) and v.get("url"):
+            try:
+                px = int(str(v.get("width") or 0))
+            except (TypeError, ValueError):
+                px = 0
+            if px > best_px:
+                best, best_px = v["url"], px
+    return best
+
+
+def pinterest_media(url):
+    """Return {'videos': [urls], 'images': [slide urls], 'title': str,
+    'thumb': url} for a pin — videos for video pins, all carousel slides
+    for slides pins, the single image for image pins."""
+    pin = pinterest_pin_data(url)
+    title = (pin.get("title") or pin.get("grid_title")
+             or pin.get("description") or "").strip() or "Pinterest pin"
+    thumb = _best_image_url(pin.get("images") or {})
+
+    videos = []
+    video_lists = []
+    vl = ((pin.get("videos") or {}).get("video_list"))
+    if isinstance(vl, dict):
+        video_lists.append(vl)
+    for page in ((pin.get("story_pin_data") or {}).get("pages") or []):
+        for block in ((page or {}).get("blocks") or []):
+            inner = ((block or {}).get("video") or {}).get("video_list")
+            if isinstance(inner, dict):
+                video_lists.append(inner)
+    for vl in video_lists:
+        # Each entry carries its own resolution — keep the largest.
+        best_here = None
+        for fmt in vl.values():
+            if not isinstance(fmt, dict):
+                continue
+            u = fmt.get("url")
+            if not u or u in videos or ".m3u8" in u:
+                continue
+            score = (int(fmt.get("height") or 0), int(fmt.get("width") or 0))
+            if best_here is None or score > best_here[0]:
+                best_here = (score, u)
+        if best_here:
+            videos.append(best_here[1])
+
+    images = []
+    slots = ((pin.get("carousel_data") or {}).get("carousel_slots")) or []
+    for slot in slots:
+        u = _best_image_url((slot or {}).get("images") or {})
+        if u:
+            images.append(u)
+    if not images and pin.get("images"):
+        u = _best_image_url(pin["images"])
+        if u:
+            images.append(u)
+    # de-dup, keep order
+    images = list(dict.fromkeys(images))
+    return {"videos": videos, "images": images, "title": title, "thumb": thumb}
+
+
+def _safe_filename(name, max_len=70):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(name or "pinterest")).strip()
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return (name or "pinterest")[:max_len]
+
+
+def pinterest_direct_download(url, out_dir, mode, progress_cb=None):
+    """Download a Pinterest pin straight from its JSON data: video pins as
+    mp4 (mp3 for audio mode when ffmpeg exists), image/slides pins as ALL
+    slides at original quality. Returns {'files': [...], 'title', 'thumb'}."""
+    media = pinterest_media(url)
+    files = []
+    title = _safe_filename(media["title"])
+
+    def tick(done, total_bytes=0):
+        if progress_cb:
+            progress_cb({"status": "downloading",
+                         "downloaded_bytes": done, "total_bytes": total_bytes})
+
+    def fetch_to(url_, path):
+        req = urllib.request.Request(url_, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": "https://www.pinterest.com/"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(path, "wb") as f:
+            shutil.copyfileobj(resp, f)
+        if os.path.getsize(path) < 1024:
+            os.remove(path)
+            raise RuntimeError("Downloaded file too small — rejected.")
+
+    if media["videos"]:
+        pin_id = _pin_id_of(url) or uuid.uuid4().hex[:8]
+        video_url = media["videos"][0]
+        ext = "mp4"
+        path = os.path.join(out_dir, f"{title} [{pin_id}].{ext}")
+        fetch_to(video_url, path)
+        files.append(os.path.basename(path))
+        if mode == "audio" and shutil.which("ffmpeg"):
+            mp3 = os.path.splitext(path)[0] + ".mp3"
+            import subprocess
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", path, "-vn", "-c:a", "libmp3lame",
+                     "-q:a", "2", mp3],
+                    check=True, capture_output=True, timeout=300)
+                os.remove(path)
+                files = [os.path.basename(mp3)]
+            except Exception:
+                pass  # keep the mp4
+        if progress_cb:
+            progress_cb({"status": "finished"})
+        return {"files": files, "title": media["title"], "thumb": media["thumb"]}
+
+    if not media["images"]:
+        raise RuntimeError("No downloadable media found on this pin.")
+
+    pin_id = _pin_id_of(url) or uuid.uuid4().hex[:8]
+    total = len(media["images"])
+    for i, img_url in enumerate(media["images"], 1):
+        path = os.path.join(
+            out_dir,
+            f"{title} [{pin_id}]{'' if total == 1 else f' ({i})'}.jpg")
+        fetch_to(img_url, path)
+        files.append(os.path.basename(path))
+        tick(i)
+    if progress_cb:
+        progress_cb({"status": "finished"})
+    return {"files": files, "title": media["title"], "thumb": media["thumb"]}
+
+
+def _ig_is_sidecar(post):
+    """instaloader removed Post.is_sidecar in 4.16 — detect carousels via
+    typename instead so the fallback works on old and new versions."""
+    if hasattr(post, "is_sidecar"):
+        return bool(post.is_sidecar)
+    return getattr(post, "typename", "") in ("GraphSidecar", "carousel_container")
+
+
 def instaloader_download(url, out_dir, mode="video"):
     """Download Instagram content using instaloader (works without cookies)."""
     if not HAS_INSTALOADER:
@@ -334,7 +609,7 @@ def instaloader_download(url, out_dir, mode="video"):
 
     downloaded = []
 
-    if post.is_sidecar:
+    if _ig_is_sidecar(post):
         # Carousel - download all items
         for i, node in enumerate(post.get_sidecar_nodes()):
             if node.is_video and node.video_url:
@@ -378,7 +653,7 @@ def instaloader_download(url, out_dir, mode="video"):
         "files": downloaded,
         "title": (post.caption or "")[:80] or shortcode,
         "is_video": post.is_video,
-        "is_carousel": post.is_sidecar,
+        "is_carousel": _ig_is_sidecar(post),
         "thumb": post.url if not post.is_video else None,
     }
 
@@ -403,6 +678,11 @@ def instaloader_info(url):
     )
     post = instaloader.Post.from_shortcode(L.context, shortcode)
 
+    sidecar = _ig_is_sidecar(post)
+    nodes = list(post.get_sidecar_nodes()) if sidecar else []
+    # An all-image carousel should download as frames, not "video"
+    all_images = bool(nodes) and not any(getattr(n, "is_video", False)
+                                         for n in nodes)
     return {
         "title": (post.caption or "")[:80] or shortcode,
         "thumbnail": post.url,
@@ -412,9 +692,10 @@ def instaloader_info(url):
         "sizes": {},
         "audio_size": 0,
         "platform": "instagram",
-        "is_carousel": post.is_sidecar,
+        "is_carousel": sidecar,
         "is_video": post.is_video,
-        "count": len(post.get_sidecar_nodes()) if post.is_sidecar else 1,
+        "is_image": all_images or (not post.is_video and not sidecar),
+        "count": len(nodes) if sidecar else 1,
     }
 
 
@@ -428,10 +709,36 @@ def info():
         platform = platform_of(url)
         try:
             d = extract_with_fallback(
-                lambda bc: platform_opts(platform, bc), url, download=False)
+                lambda bc, v=0: platform_opts(platform, bc, v),
+                url, download=False, platform=platform)
         except Exception as extract_err:
             err_msg = str(extract_err)
-            # Image-only content (Pinterest image pin, Instagram photo)
+            # Pinterest: yt-dlp only understands video pins — image pins and
+            # multi-image slides pins fail. PinResource JSON has everything.
+            if platform == "pinterest":
+                try:
+                    media = pinterest_media(url)
+                    base = dict(
+                        title=media["title"], thumbnail=media["thumb"],
+                        uploader=None, duration=None, heights=[],
+                        sizes={}, audio_size=0, platform="pinterest")
+                    if media["videos"]:
+                        return jsonify(**base)
+                    base["is_image"] = True
+                    base["count"] = len(media["images"])
+                    return jsonify(**base)
+                except Exception:
+                    return jsonify(error=clean_err(extract_err)), 400
+            # Instagram: any failure → try instaloader (works without cookies
+            # for public posts), else return a clear, actionable message.
+            if platform == "instagram":
+                if HAS_INSTALOADER:
+                    try:
+                        return jsonify(**instaloader_info(url))
+                    except Exception:
+                        pass
+                return jsonify(error=clean_err(extract_err)), 400
+            # Image-only content on other sites (Instagram photo, etc.)
             if "No video formats found" in err_msg or "empty media response" in err_msg:
                 # Try to get thumbnail via a lighter extraction
                 try:
@@ -455,24 +762,8 @@ def info():
                         )
                 except Exception:
                     pass
-                # Try instaloader for Instagram (works without cookies)
-                if platform == "instagram" and HAS_INSTALOADER:
-                    try:
-                        info_data = instaloader_info(url)
-                        return jsonify(**info_data)
-                    except Exception as ig_err:
-                        return jsonify(error=(
-                            f"Could not access this Instagram post: {str(ig_err)[:150]}. "
-                            "The post may be private."
-                        )), 400
-                if platform == "instagram":
-                    return jsonify(error=(
-                        "Instagram requires login to access this post. "
-                        "Export your browser cookies to a cookies.txt file "
-                        "and set the COOKIES_FILE environment variable."
-                    )), 400
-                return jsonify(error="This is an image-only pin. "
-                                     "Use Frames mode to download it."), 400
+                return jsonify(error="This is an image-only post. "
+                                     "It will download as frames — press Download."), 400
             raise
         # Handle playlists (Instagram carousels)
         if d and d.get("_type") == "playlist":
@@ -577,8 +868,8 @@ def run_job(job_id, url, mode, height, collection=""):
     try:
         job["status"] = "downloading"
         # Build opts factory that includes output template and progress hooks
-        def make_opts(bc):
-            o = platform_opts(platform, bc)
+        def make_opts(bc, v=0):
+            o = platform_opts(platform, bc, v)
             o.update({
                 "outtmpl": os.path.join(out_dir, "%(title).80B [%(id)s].%(ext)s"),
                 "progress_hooks": [hook],
@@ -602,7 +893,7 @@ def run_job(job_id, url, mode, height, collection=""):
                     o["format"] = f"bestvideo{hh}+bestaudio/best{hh}/best"
                 o["merge_output_format"] = "mp4"
             return o
-        d = extract_with_fallback(make_opts, url, download=True)
+        d = extract_with_fallback(make_opts, url, download=True, platform=platform)
         job["title"] = d.get("title")
         
         # Handle playlists (Instagram carousels return multiple entries)
@@ -665,13 +956,60 @@ def run_job(job_id, url, mode, height, collection=""):
             }, user_id=uid)
     except Exception as e:
         err_msg = str(e)
+        # Pinterest: yt-dlp can't handle image pins / multi-image slides —
+        # PinResource JSON can (videos, single images, every carousel slide).
+        if platform == "pinterest":
+            try:
+                job["status"] = "downloading"
+                job["percent"] = 10
+                result = pinterest_direct_download(url, out_dir, mode,
+                                                   progress_cb=hook)
+                files = result.get("files") or []
+                if not files:
+                    raise RuntimeError("Nothing was downloaded.")
+                job["title"] = result.get("title") or job.get("title")
+                job["filename"] = files[0]
+                job["status"] = "done"
+                job["percent"] = 100
+                exts = {os.path.splitext(f)[1].lower() for f in files}
+                if exts & {".jpg", ".jpeg", ".png", ".webp"}:
+                    rec_mode = "frames"
+                elif ".mp3" in exts:
+                    rec_mode = "audio"
+                else:
+                    rec_mode = "video"
+                for fn in files:
+                    path = os.path.join(out_dir, fn)
+                    try:
+                        sz = os.path.getsize(path)
+                    except OSError:
+                        sz = 0
+                    index_add({
+                        "job_id": job_id,
+                        "file": os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/"),
+                        "title": (f"{result.get('title', 'Pinterest')} - {fn}"
+                                  if len(files) > 1 else (result.get("title") or fn)),
+                        "url": url,
+                        "platform": "pinterest",
+                        "mode": rec_mode,
+                        "height": height,
+                        "collection": collection or "Unsorted",
+                        "size": sz,
+                        "thumb": result.get("thumb"),
+                        "ts": int(time.time()),
+                    }, user_id=uid)
+                return
+            except Exception:
+                pass  # fall through to the generic fallbacks below
         # If "No video formats found" and mode was video, retry as frames (image download)
-        if ("No video formats found" in err_msg or "empty media response" in err_msg) and mode != "frames":
+        # (Pinterest is handled above — yt-dlp will fail the same way again.)
+        if ("No video formats found" in err_msg or "empty media response" in err_msg) \
+                and mode != "frames" and platform != "pinterest":
             try:
                 job["status"] = "downloading"
                 job["percent"] = 0
-                def make_img_opts(bc):
-                    o = platform_opts(platform, bc)
+                def make_img_opts(bc, v=0):
+                    o = platform_opts(platform, bc, v)
                     o.update({
                         "outtmpl": os.path.join(out_dir, "%(title).80B [%(id)s].%(ext)s"),
                         "progress_hooks": [hook],
@@ -680,7 +1018,8 @@ def run_job(job_id, url, mode, height, collection=""):
                         "format": "best",
                     })
                     return o
-                d2 = extract_with_fallback(make_img_opts, url, download=True)
+                d2 = extract_with_fallback(make_img_opts, url, download=True,
+                                           platform=platform)
                 job["title"] = d2.get("title") or job.get("title")
                 files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
                 if files:
@@ -1642,7 +1981,7 @@ function openType(f){FILT=f;window._collFilter=null;
 async function doFetch(){
   const url=$('url').value.trim();const m=$('msg');m.className='msg';m.textContent='Fetching…';$('go').disabled=true;
   try{const info=await post('/api/info',{url});
-    INFO=info;CUR_URL=url;MODE='video';SEL_H='';$('rmsg').textContent='';
+    INFO=info;CUR_URL=url;MODE=info.is_image?'frames':'video';SEL_H='';$('rmsg').textContent='';
     m.textContent='';renderReady();show('ready')}
   catch(e){m.className='msg err';m.textContent=e.message}
   $('go').disabled=false}
@@ -1656,6 +1995,7 @@ function renderReady(){
   $('ptitle').textContent=INFO.title||'Untitled';
   const bits=[];
   if(INFO.uploader)bits.push('@'+INFO.uploader);
+  if(INFO.count>1)bits.push(INFO.count+' slides');
   if(INFO.width&&INFO.height)bits.push(INFO.width+' x '+INFO.height);
   if(INFO.fps)bits.push(Math.round(INFO.fps)+' fps');
   if(!INFO.width&&INFO.duration)bits.push(fmtT(INFO.duration));
@@ -1866,7 +2206,7 @@ async function loadSettings(){
 /* ---------------- boot ---------------- */
 const pend=sessionStorage.getItem('rs_pending');
 if(pend){sessionStorage.removeItem('rs_pending');
-  try{const {url,info}=JSON.parse(pend);$('url').value=url;INFO=info;CUR_URL=url;MODE='video';SEL_H='';
+  try{const {url,info}=JSON.parse(pend);$('url').value=url;INFO=info;CUR_URL=url;MODE=info.is_image?'frames':'video';SEL_H='';
     renderReady();show('ready')}
   catch(e){show('home')}}
 else if(location.hash==='#library')show('library');
@@ -2306,7 +2646,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 async function doFetch(){
   const url=$('murl').value.trim();const m=$('mmsg');m.className='msg';m.textContent='Fetching…';$('mgo').disabled=true;
   try{const info=await post('/api/info',{url});
-    INFO=info;CUR_URL=url;MODE='video';SEL_H='';$('mrmsg').textContent='';
+    INFO=info;CUR_URL=url;MODE=info.is_image?'frames':'video';SEL_H='';$('mrmsg').textContent='';
     m.textContent='';renderReady();$('mform').style.display='none';$('mready').style.display=''}
   catch(e){m.className='msg err';m.textContent=e.message}
   $('mgo').disabled=false}
@@ -2319,6 +2659,7 @@ function renderReady(){
   $('mptitle').textContent=INFO.title||'Untitled';
   const bits=[];
   if(INFO.uploader)bits.push('@'+INFO.uploader);
+  if(INFO.count>1)bits.push(INFO.count+' slides');
   if(INFO.width&&INFO.height)bits.push(INFO.width+' x '+INFO.height);
   if(INFO.fps)bits.push(Math.round(INFO.fps)+' fps');
   if(!INFO.width&&INFO.duration)bits.push(fmtT(INFO.duration));
@@ -2422,7 +2763,7 @@ loadLib();
 const params=new URLSearchParams(location.search);
 const pend=sessionStorage.getItem('rs_pending');
 if(pend){sessionStorage.removeItem('rs_pending');
-  try{const {url,info}=JSON.parse(pend);INFO=info;CUR_URL=url;MODE='video';SEL_H='';
+  try{const {url,info}=JSON.parse(pend);INFO=info;CUR_URL=url;MODE=info.is_image?'frames':'video';SEL_H='';
     openModal();renderReady();$('mform').style.display='none';$('mready').style.display=''}
   catch(e){openModal()}}
 else if(params.get('new')==='1')openModal();
