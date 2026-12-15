@@ -143,6 +143,15 @@ def _browser_profiles_exist():
 def base_opts(browser="chrome", variant=0):
     opts = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
+        # yt-dlp needs a JS runtime (deno/node) to use YouTube's
+        # tv_samsung/web clients; without one only the jsless visionos
+        # client is used and server IPs get "Sign in to confirm you're
+        # not a bot". Whichever runtime exists on this machine is picked up.
+        "js_runtimes": {"deno": {}, "node": {}},
+        # Challenge-solver scripts: the yt-dlp-ejs pip package when it
+        # matches, otherwise downloaded from the yt-dlp/ejs GitHub release
+        # that matches this yt-dlp version.
+        "remote_components": ("ejs:github",),
         "extractor_args": {"youtube": {
             "player_client": list(_YT_CLIENT_VARIANTS[variant % len(_YT_CLIENT_VARIANTS)]),
         }},
@@ -317,6 +326,24 @@ def fetch_image_fallback(url, out_dir):
     resp = urllib.request.urlopen(req, timeout=30)
     html = resp.read().decode("utf-8", errors="ignore")
 
+    # Multi-slide content that we can only grab one image from would be a
+    # silent lie — the user asked for every slide (and the reel). Fail with
+    # an actionable message instead of returning one picture as "done".
+    if "instagram.com" in url and re.search(
+            r'"edge_sidecar_to_children"|"GraphSidecar"|"carousel_media"',
+            html):
+        raise RuntimeError(
+            "This Instagram post is a carousel with multiple slides, but only "
+            "one image was reachable — Instagram is rate-limiting this "
+            "server. Wait a few minutes and retry, or set COOKIES_FILE with "
+            "your login cookies for reliable access.")
+    if "pinterest." in url and re.search(
+            r'"carousel_slots"|"carousel_data"', html):
+        raise RuntimeError(
+            "This pin has multiple slides, but only one image was reachable. "
+            "Retry in a minute — if it keeps failing, the pin may be "
+            "login-only.")
+
     candidates = []
     m = re.findall(r'property="og:image"[^>]*content="([^"]+)"', html)
     candidates += m
@@ -453,10 +480,28 @@ def _best_image_url(images):
     return best
 
 
+def _best_video_url(video_list):
+    """Pick the largest non-HLS rendition from a Pinterest 'video_list'."""
+    if not isinstance(video_list, dict):
+        return None
+    best = None
+    for fmt in video_list.values():
+        if not isinstance(fmt, dict):
+            continue
+        u = fmt.get("url")
+        if not u or ".m3u8" in u:
+            continue
+        score = (int(fmt.get("height") or 0), int(fmt.get("width") or 0))
+        if best is None or score > best[0]:
+            best = (score, u)
+    return best[1] if best else None
+
+
 def pinterest_media(url):
-    """Return {'videos': [urls], 'images': [slide urls], 'title': str,
-    'thumb': url} for a pin — videos for video pins, all carousel slides
-    for slides pins, the single image for image pins."""
+    """Return {'videos': [urls], 'images': [slide urls], 'has_slides': bool,
+    'title': str, 'thumb': url} for a pin — videos for video pins and every
+    video slide of a mixed pin, all slides for carousel/story pins, the
+    single image for image pins."""
     pin = pinterest_pin_data(url)
     title = (pin.get("title") or pin.get("grid_title")
              or pin.get("description") or "").strip() or "Pinterest pin"
@@ -467,39 +512,51 @@ def pinterest_media(url):
     vl = ((pin.get("videos") or {}).get("video_list"))
     if isinstance(vl, dict):
         video_lists.append(vl)
-    for page in ((pin.get("story_pin_data") or {}).get("pages") or []):
+    pages = ((pin.get("story_pin_data") or {}).get("pages")) or []
+    for page in pages:
         for block in ((page or {}).get("blocks") or []):
             inner = ((block or {}).get("video") or {}).get("video_list")
             if isinstance(inner, dict):
                 video_lists.append(inner)
     for vl in video_lists:
-        # Each entry carries its own resolution — keep the largest.
-        best_here = None
-        for fmt in vl.values():
-            if not isinstance(fmt, dict):
-                continue
-            u = fmt.get("url")
-            if not u or u in videos or ".m3u8" in u:
-                continue
-            score = (int(fmt.get("height") or 0), int(fmt.get("width") or 0))
-            if best_here is None or score > best_here[0]:
-                best_here = (score, u)
-        if best_here:
-            videos.append(best_here[1])
+        u = _best_video_url(vl)
+        if u and u not in videos:
+            videos.append(u)
 
     images = []
     slots = ((pin.get("carousel_data") or {}).get("carousel_slots")) or []
     for slot in slots:
+        # A slide can be a video itself (mixed pin) — count it as video.
+        sv = ((slot or {}).get("videos") or {}).get("video_list")
+        if isinstance(sv, dict):
+            u = _best_video_url(sv)
+            if u and u not in videos:
+                videos.append(u)
+            continue
         u = _best_image_url((slot or {}).get("images") or {})
         if u:
             images.append(u)
+    has_slides = bool(slots) or len(pages) > 1
+    # Story/idea pins: every page is a slide — images for image pages
+    # (video pages already contributed their video above).
+    for page in pages:
+        has_vid = bool((page or {}).get("video")) or any(
+            (b or {}).get("video") for b in ((page or {}).get("blocks") or []))
+        if has_vid:
+            continue
+        img = (page or {}).get("image")
+        if isinstance(img, dict):
+            u = _best_image_url(img.get("images") or {})
+            if u:
+                images.append(u)
     if not images and pin.get("images"):
         u = _best_image_url(pin["images"])
         if u:
             images.append(u)
     # de-dup, keep order
     images = list(dict.fromkeys(images))
-    return {"videos": videos, "images": images, "title": title, "thumb": thumb}
+    return {"videos": videos, "images": images, "has_slides": has_slides,
+            "title": title, "thumb": thumb}
 
 
 def _safe_filename(name, max_len=70):
@@ -532,41 +589,48 @@ def pinterest_direct_download(url, out_dir, mode, progress_cb=None):
             os.remove(path)
             raise RuntimeError("Downloaded file too small — rejected.")
 
-    if media["videos"]:
-        pin_id = _pin_id_of(url) or uuid.uuid4().hex[:8]
-        video_url = media["videos"][0]
-        ext = "mp4"
-        path = os.path.join(out_dir, f"{title} [{pin_id}].{ext}")
-        fetch_to(video_url, path)
-        files.append(os.path.basename(path))
-        if mode == "audio" and shutil.which("ffmpeg"):
-            mp3 = os.path.splitext(path)[0] + ".mp3"
-            import subprocess
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", path, "-vn", "-c:a", "libmp3lame",
-                     "-q:a", "2", mp3],
-                    check=True, capture_output=True, timeout=300)
-                os.remove(path)
-                files = [os.path.basename(mp3)]
-            except Exception:
-                pass  # keep the mp4
-        if progress_cb:
-            progress_cb({"status": "finished"})
-        return {"files": files, "title": media["title"], "thumb": media["thumb"]}
-
-    if not media["images"]:
-        raise RuntimeError("No downloadable media found on this pin.")
-
     pin_id = _pin_id_of(url) or uuid.uuid4().hex[:8]
-    total = len(media["images"])
-    for i, img_url in enumerate(media["images"], 1):
-        path = os.path.join(
-            out_dir,
-            f"{title} [{pin_id}]{'' if total == 1 else f' ({i})'}.jpg")
-        fetch_to(img_url, path)
-        files.append(os.path.basename(path))
-        tick(i)
+
+    # Video first: video pins, and every video slide of a mixed pin.
+    if media["videos"]:
+        n_vids = len(media["videos"])
+        for vi, video_url in enumerate(media["videos"], 1):
+            suffix = "" if n_vids == 1 else f" ({vi})"
+            path = os.path.join(out_dir, f"{title} [{pin_id}]{suffix}.mp4")
+            fetch_to(video_url, path)
+            files.append(os.path.basename(path))
+            if mode == "audio" and shutil.which("ffmpeg"):
+                mp3 = os.path.splitext(path)[0] + ".mp3"
+                import subprocess
+                try:
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-i", path, "-vn", "-c:a", "libmp3lame",
+                         "-q:a", "2", mp3],
+                        check=True, capture_output=True, timeout=300)
+                    os.remove(path)
+                    files[-1] = os.path.basename(mp3)
+                except Exception:
+                    pass  # keep the mp4
+        # Audio mode is sound only; a plain video pin has no slides to add.
+        if mode == "audio" or not media.get("has_slides"):
+            if progress_cb:
+                progress_cb({"status": "finished"})
+            return {"files": files, "title": media["title"],
+                    "thumb": media["thumb"]}
+
+    # All-image pins, and every slide of a mixed (video + slides) pin.
+    if media["images"]:
+        total = len(media["images"])
+        for i, img_url in enumerate(media["images"], 1):
+            path = os.path.join(
+                out_dir,
+                f"{title} [{pin_id}]{'' if total == 1 else f' ({i})'}.jpg")
+            fetch_to(img_url, path)
+            files.append(os.path.basename(path))
+            tick(i)
+
+    if not files:
+        raise RuntimeError("No downloadable media found on this pin.")
     if progress_cb:
         progress_cb({"status": "finished"})
     return {"files": files, "title": media["title"], "thumb": media["thumb"]}
@@ -610,9 +674,14 @@ def instaloader_download(url, out_dir, mode="video"):
     downloaded = []
 
     if _ig_is_sidecar(post):
-        # Carousel - download all items
+        # Carousel - download all items (the reel AND every slide)
         for i, node in enumerate(post.get_sidecar_nodes()):
-            if node.is_video and node.video_url:
+            if node.is_video:
+                if not node.video_url:
+                    raise RuntimeError(
+                        "Instagram didn't serve the video inside this "
+                        "carousel (rate-limited). Wait a few minutes and "
+                        "retry.")
                 media_url = node.video_url
                 ext = "mp4"
             elif node.display_url:
@@ -723,6 +792,12 @@ def info():
                         uploader=None, duration=None, heights=[],
                         sizes={}, audio_size=0, platform="pinterest")
                     if media["videos"]:
+                        # Mixed pins (video + slides): total slide count is
+                        # videos + images. A plain video pin keeps count=1
+                        # (its cover image is not a slide).
+                        base["count"] = (
+                            len(media["videos"]) + len(media["images"])
+                            if media.get("has_slides") else 1)
                         return jsonify(**base)
                     base["is_image"] = True
                     base["count"] = len(media["images"])
@@ -906,11 +981,21 @@ def run_job(job_id, url, mode, height, collection=""):
             if not files:
                 raise RuntimeError("Nothing was downloaded.")
             job["filename"] = files[0]
+            job["files"] = list(files)
             job["status"] = "done"
             # Add all files to library
             total_size = 0
             for fn in files:
                 path = os.path.join(out_dir, fn)
+                # Playlists can mix videos and image slides — categorize
+                # each file by what it actually is.
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    rec_mode = "frames"
+                elif ext in (".mp3", ".m4a", ".aac", ".opus", ".wav"):
+                    rec_mode = "audio"
+                else:
+                    rec_mode = mode
                 try:
                     sz = os.path.getsize(path)
                     total_size += sz
@@ -922,7 +1007,7 @@ def run_job(job_id, url, mode, height, collection=""):
                     "title": f"{d.get('title', 'Carousel')} - {fn}",
                     "url": url,
                     "platform": platform_of(url),
-                    "mode": mode,
+                    "mode": rec_mode,
                     "height": height,
                     "collection": collection or "Unsorted",
                     "size": sz,
@@ -935,6 +1020,7 @@ def run_job(job_id, url, mode, height, collection=""):
             if not files:
                 raise RuntimeError("Nothing was downloaded.")
             job["filename"] = files[0]
+            job["files"] = list(files)
             job["status"] = "done"
             path = os.path.join(out_dir, files[0])
             try:
@@ -956,6 +1042,9 @@ def run_job(job_id, url, mode, height, collection=""):
             }, user_id=uid)
     except Exception as e:
         err_msg = str(e)
+        # Most specific error from a fallback below, if any — reported
+        # instead of the original one (it tells the user what to do).
+        fb_err = None
         # Pinterest: yt-dlp can't handle image pins / multi-image slides —
         # PinResource JSON can (videos, single images, every carousel slide).
         if platform == "pinterest":
@@ -969,17 +1058,20 @@ def run_job(job_id, url, mode, height, collection=""):
                     raise RuntimeError("Nothing was downloaded.")
                 job["title"] = result.get("title") or job.get("title")
                 job["filename"] = files[0]
+                job["files"] = list(files)
                 job["status"] = "done"
                 job["percent"] = 100
-                exts = {os.path.splitext(f)[1].lower() for f in files}
-                if exts & {".jpg", ".jpeg", ".png", ".webp"}:
-                    rec_mode = "frames"
-                elif ".mp3" in exts:
-                    rec_mode = "audio"
-                else:
-                    rec_mode = "video"
                 for fn in files:
                     path = os.path.join(out_dir, fn)
+                    # Mixed pins carry a video AND slides — each file is
+                    # categorized by what it actually is.
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                        rec_mode = "frames"
+                    elif ext in (".mp3", ".m4a", ".aac", ".opus", ".wav"):
+                        rec_mode = "audio"
+                    else:
+                        rec_mode = "video"
                     try:
                         sz = os.path.getsize(path)
                     except OSError:
@@ -999,7 +1091,8 @@ def run_job(job_id, url, mode, height, collection=""):
                         "ts": int(time.time()),
                     }, user_id=uid)
                 return
-            except Exception:
+            except Exception as ex:
+                fb_err = ex
                 pass  # fall through to the generic fallbacks below
         # If "No video formats found" and mode was video, retry as frames (image download)
         # (Pinterest is handled above — yt-dlp will fail the same way again.)
@@ -1024,6 +1117,7 @@ def run_job(job_id, url, mode, height, collection=""):
                 files = [f for f in os.listdir(out_dir) if not f.endswith((".part", ".ytdl"))]
                 if files:
                     job["filename"] = files[0]
+                    job["files"] = list(files)
                     job["status"] = "done"
                     for fn in files:
                         path = os.path.join(out_dir, fn)
@@ -1045,7 +1139,8 @@ def run_job(job_id, url, mode, height, collection=""):
                             "ts": int(time.time()),
                         }, user_id=uid)
                     return
-            except Exception:
+            except Exception as ex:
+                fb_err = ex
                 pass  # fall through to instaloader / image fallback below
         # Instagram fallback: use instaloader (works without cookies)
         if platform == "instagram" and HAS_INSTALOADER and (
@@ -1058,10 +1153,20 @@ def run_job(job_id, url, mode, height, collection=""):
                 job["percent"] = 90
                 files = result["files"]
                 job["filename"] = files[0]
+                job["files"] = list(files)
                 job["status"] = "done"
                 job["percent"] = 100
                 for fn in files:
                     path = os.path.join(out_dir, fn)
+                    # Mixed carousels deliver a reel AND image slides —
+                    # categorize each file by what it actually is.
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                        rec_mode = "frames"
+                    elif ext in (".mp3", ".m4a", ".aac", ".opus", ".wav"):
+                        rec_mode = "audio"
+                    else:
+                        rec_mode = mode
                     try:
                         sz = os.path.getsize(path)
                     except OSError:
@@ -1072,7 +1177,7 @@ def run_job(job_id, url, mode, height, collection=""):
                         "title": f"{result['title']} - {fn}" if len(files) > 1 else result["title"],
                         "url": url,
                         "platform": "instagram",
-                        "mode": mode,
+                        "mode": rec_mode,
                         "height": height,
                         "collection": collection or "Unsorted",
                         "size": sz,
@@ -1080,7 +1185,8 @@ def run_job(job_id, url, mode, height, collection=""):
                         "ts": int(time.time()),
                     }, user_id=uid)
                 return
-            except Exception:
+            except Exception as ex:
+                fb_err = ex
                 pass  # fall through to image fallback below
         # Last resort: raw HTTP image download (Pinterest image pins, etc.)
         if "No video formats found" in err_msg or "empty media response" in err_msg:
@@ -1089,6 +1195,7 @@ def run_job(job_id, url, mode, height, collection=""):
                 job["percent"] = 50
                 fn = fetch_image_fallback(url, out_dir)
                 job["filename"] = fn
+                job["files"] = [fn]
                 job["status"] = "done"
                 job["percent"] = 100
                 path = os.path.join(out_dir, fn)
@@ -1110,10 +1217,11 @@ def run_job(job_id, url, mode, height, collection=""):
                     "ts": int(time.time()),
                 }, user_id=uid)
                 return
-            except Exception:
+            except Exception as ex:
+                fb_err = ex
                 pass  # fall through to original error
         job["status"] = "error"
-        job["error"] = clean_err(e)
+        job["error"] = clean_err(fb_err or e)
 
 
 @app.post("/api/download")
@@ -1155,6 +1263,46 @@ def progress(job_id):
 @app.get("/api/file/<job_id>")
 def get_file(job_id):
     user_id = get_user_id()
+    want = (request.args.get("f") or "").strip().replace("\\", "/")
+    if want:
+        # Multi-file downloads: serve ONE specific file so every slide
+        # has its own working save link (library entries use this).
+        if ".." in want.split("/"):
+            abort(400)
+        for rec in index_read():
+            if (rec.get("file") == want and rec.get("user_id") == user_id
+                    and os.path.basename(
+                        os.path.dirname(rec.get("file") or "")) == job_id):
+                path = os.path.join(DOWNLOAD_DIR, rec["file"])
+                if os.path.isfile(path):
+                    return send_file(path, as_attachment=True,
+                                     download_name=os.path.basename(path))
+        abort(404)
+    if (request.args.get("zip") or "") == "1":
+        # Whole job as one ZIP — every slide of a carousel in a single
+        # download. Ownership is enforced per index record.
+        import io
+        import zipfile
+        rels = []
+        seen = set()
+        for rec in index_read():
+            f = rec.get("file") or ""
+            if (rec.get("job_id") == job_id and rec.get("user_id") == user_id
+                    and f and f not in seen
+                    and os.path.isfile(os.path.join(DOWNLOAD_DIR, f))):
+                seen.add(f)
+                rels.append(f)
+        if not rels:
+            abort(404)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in rels:
+                zf.write(os.path.join(DOWNLOAD_DIR, f),
+                         arcname=os.path.basename(f))
+        buf.seek(0)
+        j = jobs.get(job_id) or {}
+        base = _safe_filename(j.get("title") or job_id)
+        return send_file(buf, as_attachment=True, download_name=f"{base}.zip")
     job = jobs.get(job_id)
     if job and job.get("status") == "done" and job.get("filename"):
         # Strict ownership check
@@ -1183,6 +1331,9 @@ def get_file(job_id):
 def library():
     user_id = get_user_id()
     idx = {r.get("job_id"): r for r in index_read()}
+    # Multi-file jobs share one job_id — match each file to its own
+    # record by exact path so every slide shows its real name.
+    idx_path = {r.get("file"): r for r in index_read() if r.get("file")}
     items = []
     for root, _dirs, files in os.walk(DOWNLOAD_DIR):
         for fn in files:
@@ -1194,7 +1345,8 @@ def library():
             except OSError:
                 continue
             job_id = os.path.basename(os.path.dirname(path))
-            rec = idx.get(job_id, {})
+            rel = os.path.relpath(path, DOWNLOAD_DIR).replace("\\", "/")
+            rec = idx_path.get(rel) or idx.get(job_id, {})
             # Only include items belonging to this user (strict: records
             # without a user_id are orphaned/legacy and visible to nobody)
             if rec.get("user_id") != user_id:
@@ -1269,6 +1421,7 @@ def jobs_list():
             "error": j.get("error"),
             "downloaded": j.get("downloaded"),
             "total": j.get("total"),
+            "files": j.get("files"),
             "created": j.get("created", 0),
         })
     items.sort(key=lambda x: -x["created"])
@@ -2092,7 +2245,10 @@ function startSaving(){
     if(j.status==='done'){setRow(2,'done','Done');setRow(3,'done','Done');setRow(4,'done','Done');
       clearInterval(POLL);
       $('fill').style.width='100%';$('pct').textContent='100';
-      $('savebtn').href='/api/file/'+JOB;$('savebtn').style.display='';
+      const nf=(j.files||[]).length;
+      $('savebtn').href='/api/file/'+JOB+(nf>1?'?zip=1':'');
+      $('savebtn').textContent=nf>1?('⬇ Save all '+nf+' files (ZIP)'):'⬇ Save file';
+      $('savebtn').style.display='';
       $('keepbtn').textContent='Back to Home →'}
     if(j.status==='error'){clearInterval(POLL);
       const e=$('errcard');e.style.display='';e.textContent=j.error||'Something went wrong.';
@@ -2149,14 +2305,14 @@ function renderLib(){
     const ext=(it.ext||'').toUpperCase();
     const fresh=it.ts&&(Date.now()/1000-it.ts<21600);
     return `<div class="card litem">
-      <a class="lthumb" style="background:${col};text-decoration:none;color:${it.platform==='youtube'||it.platform==='instagram'?'#fff':'var(--ink)'}" href="/api/file/${it.id}" title="Save file">
+      <a class="lthumb" style="background:${col};text-decoration:none;color:${it.platform==='youtube'||it.platform==='instagram'?'#fff':'var(--ink)'}" href="/api/file/${it.id}?f=${encodeURIComponent(it.file)}" title="Save file">
         ${it.thumb?`<img src="${it.thumb}" alt="">`:glyph}</a>
-      <a class="lmain" href="/api/file/${it.id}" style="text-decoration:none;color:inherit">
+      <a class="lmain" href="/api/file/${it.id}?f=${encodeURIComponent(it.file)}" style="text-decoration:none;color:inherit">
         <div class="lname">${esc(it.name)}</div>
         <div class="lmeta">${plat} · ${ext}${q} · ${fmtMB(it.size)}</div>
         ${fresh?'<span class="justsaved">JUST SAVED</span>':''}
       </a>
-      <a class="lmore" href="/api/file/${it.id}" title="Save file">⋮</a>
+      <a class="lmore" href="/api/file/${it.id}?f=${encodeURIComponent(it.file)}" title="Save file">⋮</a>
     </div>`}).join('');
   const empty='<div class="empty">Nothing here yet. Paste a link on Home and your clips land here.</div>';
   if(window._collFilter){
@@ -2189,7 +2345,7 @@ async function loadQueue(){
       <p class="qmeta">${meta}</p>
       ${active?`<div class="qbar"><div style="width:${j.percent||0}%"></div></div><div class="qpct">${Math.round(j.percent||0)}%</div>`:''}
       ${j.error?`<div class="qerr">${esc(j.error)}</div>`:''}
-      ${j.status==='done'?`<a class="qsave" href="/api/file/${j.job_id}">⬇ Save file</a>`:''}
+      ${j.status==='done'?`<a class="qsave" href="/api/file/${j.job_id}${(j.files||[]).length>1?'?zip=1':''}">⬇ Save${(j.files||[]).length>1?' all ('+(j.files).length+')':' file'}</a>`:''}
     </div>`}).join('')}
   catch(e){$('qlist').innerHTML='<div class="empty">Could not load the queue.</div>'}}
 
@@ -2586,7 +2742,7 @@ function render(){
       `<span class="shape" style="left:-30px;top:-40px;width:150px;height:150px;border-radius:50%;background:var(--violet)"></span><span class="shape" style="right:28px;bottom:26px;width:80px;height:80px;border-radius:50%;background:var(--pink)"></span>`
     ][i%3];
     const light=(it.platform==='pinterest');
-    return `<a class="gcard" href="/api/file/${it.id}" title="Save file">
+    return `<a class="gcard" href="/api/file/${it.id}?f=${encodeURIComponent(it.file)}" title="Save file">
       <div class="gthumb" style="background:${col};color:${light?'var(--ink)':'#fff'}">
         ${it.thumb?`<img src="${it.thumb}" alt="">`:shapes}
         <span class="gplay" style="color:var(--ink)"><svg class="ic" style="width:22px;height:22px"><use href="#i-play"/></svg></span>
@@ -2748,7 +2904,10 @@ function startSaving(){
     if(j.status==='done'){setRow(2,'done','Done');setRow(3,'done','Done');setRow(4,'done','Done');
       clearInterval(POLL);POLL=null;
       $('mfill').style.width='100%';$('mpct').textContent='100';
-      $('msavebtn').href='/api/file/'+JOB;$('msavebtn').style.display='';
+      const mnf=(j.files||[]).length;
+      $('msavebtn').href='/api/file/'+JOB+(mnf>1?'?zip=1':'');
+      $('msavebtn').textContent=mnf>1?('⬇ Save all '+mnf+' files (ZIP)'):'⬇ Save file';
+      $('msavebtn').style.display='';
       $('mkeepbtn').textContent='Back to library →';
       loadLib()}
     if(j.status==='error'){clearInterval(POLL);POLL=null;
