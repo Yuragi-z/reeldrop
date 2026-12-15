@@ -1,4 +1,8 @@
 flask>=3.0
 yt-dlp>=2025.1.1
+# YouTube challenge-solver scripts for yt-dlp's JS runtime (must match the
+# yt-dlp version's vendored script version; if it drifts, the ejs:github
+# remote component in base_opts downloads the matching one instead).
+yt-dlp-ejs==0.9.0
 gunicorn>=23.0
 instaloader>=4.16

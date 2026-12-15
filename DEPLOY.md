@@ -60,10 +60,12 @@ URL). Open it — phones get the app UI, computers get the website.
   a bot", that is YouTube blocking the server's IP, not a bug. A cookies.txt
   can be added later via the `COOKIES_FILE` environment variable in Render's
   dashboard.
-- **Instagram carousels** (photo posts, no video) are not supported — that is
-  a known limitation of yt-dlp itself.
-- **Updating**: edit files in the GitHub repo (pencil icon) and Render
-  redeploys automatically on each commit.
+- **Carousels/mixed posts**: Instagram carousels and Pinterest slides download
+  every slide as its own file (videos and images in one run). The completion
+  dialog offers "Save all files (ZIP)".
+- **Updating**: upload the changed files to GitHub (`app.py`,
+  `requirements.txt`, `Dockerfile`), then on Render use **Manual Deploy** →
+  **Clear build cache & deploy**.
 
 ## Local development (unchanged)
 
