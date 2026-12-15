@@ -92,13 +92,19 @@ def safe_collection(name) -> str:
 
 
 # YouTube player-client variants. Server IPs (Render) often get
-# "Sign in to confirm you're not a bot" from the web player — the android
-# and tv clients usually avoid that, so we try several combos in order.
+# "Sign in to confirm you're not a bot" from the web player — the tv and
+# visionos clients usually avoid that, so we try several in order.
+# Every client here was verified to return formats with yt-dlp 2026.12.06
+# under this app's format string; the old android/tv/ios picks now fail
+# ("Requested format is not available" / "The page needs to be reloaded").
 _YT_CLIENT_VARIANTS = (
-    ("default", "android"),
-    ("android",),
-    ("tv", "android"),
     ("default",),
+    ("tv_embedded",),
+    ("tv_samsung",),
+    ("visionos",),
+    ("web_embedded",),
+    ("mweb",),
+    ("android_vr",),
 )
 
 BROWSERS = ("chrome", "firefox", "edge", "brave", "opera", "safari")
@@ -193,19 +199,40 @@ def _attempt_factories(ydl_opts_factory, platform):
     return cookie + no_cookie
 
 
-def extract_with_fallback(ydl_opts_factory, url, download, platform=""):
+def _is_botcheck(e):
+    """True if the error looks like YouTube's transient server-IP bot check."""
+    low = str(e).lower()
+    return ("sign in to confirm" in low or "not a bot" in low
+            or "page needs to be reloaded" in low)
+
+
+def extract_with_fallback(ydl_opts_factory, url, download, platform="",
+                          rounds=None):
     """Try every extraction strategy and return the first success.
     Never aborts on the first content error — a later attempt may succeed
     (e.g. YouTube bot-check with cookies, then works without them).
+    YouTube bot-checks are usually transient: if every attempt hits one,
+    wait and run the whole list again (20s, then 40s) before giving up.
     If everything fails, raise the most meaningful error."""
+    if rounds is None:
+        rounds = 3 if platform == "youtube" else 1
+    attempts = _attempt_factories(ydl_opts_factory, platform)
     errors = []
-    for make in _attempt_factories(ydl_opts_factory, platform):
-        try:
-            with yt_dlp.YoutubeDL(make()) as ydl:
-                return ydl.extract_info(url, download=download)
-        except Exception as e:
-            errors.append(e)
-            continue
+    for rnd in range(rounds):
+        if rnd:
+            time.sleep(20 * rnd)
+        errors = []
+        for make in attempts:
+            try:
+                with yt_dlp.YoutubeDL(make()) as ydl:
+                    return ydl.extract_info(url, download=download)
+            except Exception as e:
+                errors.append(e)
+                continue
+        # Only a bot-check is worth waiting out — content errors
+        # (private, removed, age-restricted) will fail again next round.
+        if not (platform == "youtube" and any(_is_botcheck(e) for e in errors)):
+            break
     if not errors:
         raise RuntimeError("Extraction failed.")
     content = [e for e in errors if any(k in str(e).lower() for k in _CONTENT_ERR_KEYS)]
@@ -290,10 +317,14 @@ def clean_err(e):
                 "reels do work. For reliable access add a cookies.txt "
                 "(COOKIES_FILE).")
     # YouTube bot-check from a server IP
-    if "sign in to confirm" in low or "not a bot" in low:
+    if "sign in to confirm" in low or "not a bot" in low \
+            or "page needs to be reloaded" in low:
         if "youtube" in low or "[youtube]" in low:
-            return ("YouTube is bot-checking this server. Retry in a minute — "
-                    "if it keeps failing, the video may be age-restricted.")
+            return ("YouTube is bot-checking this server. It already retried "
+                    "for about a minute — if it still fails, the video may be "
+                    "age-restricted or YouTube is blocking this server's IP. "
+                    "For reliable access add a YouTube cookies.txt "
+                    "(COOKIES_FILE env var).")
         return "This content requires login. Only public content can be downloaded."
     # Provide helpful messages for common errors
     if "empty media response" in msg or "No video formats found" in msg:
@@ -779,7 +810,7 @@ def info():
         try:
             d = extract_with_fallback(
                 lambda bc, v=0: platform_opts(platform, bc, v),
-                url, download=False, platform=platform)
+                url, download=False, platform=platform, rounds=2)
         except Exception as extract_err:
             err_msg = str(extract_err)
             # Pinterest: yt-dlp only understands video pins — image pins and

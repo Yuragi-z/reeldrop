@@ -56,10 +56,11 @@ URL). Open it — phones get the app UI, computers get the website.
   device.
 - **Bandwidth**: 5 GB outbound per month on the free plan — roughly 30–50
   video downloads. Fine for a demo.
-- **YouTube bot checks**: if a link fails with "Sign in to confirm you're not
-  a bot", that is YouTube blocking the server's IP, not a bug. A cookies.txt
-  can be added later via the `COOKIES_FILE` environment variable in Render's
-  dashboard.
+- **YouTube bot checks**: if YouTube bot-checks the server's IP, the app
+  retries by itself for about a minute across seven player clients before
+  giving up. If it still fails (age-restricted videos, persistent blocks),
+  add a cookies.txt via the `COOKIES_FILE` environment variable in Render's
+  dashboard — that is the reliable fix for datacenter IPs.
 - **Carousels/mixed posts**: Instagram carousels and Pinterest slides download
   every slide as its own file (videos and images in one run). The completion
   dialog offers "Save all files (ZIP)".
