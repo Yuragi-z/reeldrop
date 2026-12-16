@@ -13,7 +13,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -57,8 +59,59 @@ SEED_COLLECTIONS = ["Motion refs", "B-roll", "Sound and music", "Unsorted"]
 for _c in SEED_COLLECTIONS:
     os.makedirs(os.path.join(DOWNLOAD_DIR, _c), exist_ok=True)
 
-# Optional: path to a cookies.txt (needed for some private/age-gated/Instagram items)
+# Optional: cookies for platforms that block server IPs (YouTube
+# bot-check, Pinterest login wall). COOKIES_FILE is a path to a cookies.txt;
+# on Render there is no file to point at, so COOKIES_TXT takes the file's
+# CONTENTS (pasted into the env var) and we write it out at boot.
+# Both Netscape text and JSON exports (EditThisCookie etc.) are accepted.
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "")
+COOKIES_SOURCE = "path" if COOKIES_FILE else ""
+
+
+def _write_cookies_txt(content):
+    """Turn pasted cookie data into a real cookies.txt on disk.
+    Returns the path, or "" if it can't be parsed."""
+    text = content.replace("\ufeff", "").strip()
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\n", "\n").strip()
+    if not text:
+        return ""
+    rows = []
+    if text[:1] in "[{":
+        # JSON export (EditThisCookie etc.) — convert to Netscape lines.
+        try:
+            for r in json.loads(text):
+                dom = str(r.get("domain") or "")
+                if not dom or not r.get("name"):
+                    continue
+                rows.append("\t".join([
+                    dom, "TRUE" if dom.startswith(".") else "FALSE",
+                    str(r.get("path") or "/"),
+                    "TRUE" if r.get("secure") else "FALSE",
+                    str(int(r.get("expirationDate") or 0)),
+                    str(r.get("name")), str(r.get("value") or ""),
+                ]))
+        except Exception as ex:
+            print("COOKIES_TXT looks like JSON but failed to parse:", ex)
+            return ""
+    else:
+        rows = [ln for ln in text.splitlines()
+                if ln.strip() and not ln.lstrip().startswith("#")]
+    if not rows:
+        return ""
+    path = os.path.join(tempfile.gettempdir(), "reeldrop-cookies.txt")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
+    return path
+
+
+if not COOKIES_FILE and os.environ.get("COOKIES_TXT", "").strip():
+    try:
+        COOKIES_FILE = _write_cookies_txt(os.environ["COOKIES_TXT"])
+        COOKIES_SOURCE = "env-content" if COOKIES_FILE else "env-error"
+    except Exception as ex:
+        print("COOKIES_TXT could not be used:", ex)
+        COOKIES_SOURCE = "env-error"
 
 jobs = {}  # job_id -> dict(status, percent, filename, error, title)
 
@@ -1472,11 +1525,34 @@ def settings():
     user_items = [r for r in idx if r.get("user_id") == user_id]
     _count = len(user_items)
     _size = sum(r.get("size", 0) for r in user_items)
+    # JS runtimes + challenge solver. Without node/deno yt-dlp falls back
+    # to jsless clients and datacenter IPs get "Sign in to confirm you're
+    # not a bot" — expose all three so a deployed build can be diagnosed.
+    runtimes = {}
+    for _name in ("node", "deno"):
+        runtimes[_name] = None
+        if shutil.which(_name):
+            try:
+                _p = subprocess.run([_name, "--version"], capture_output=True,
+                                    text=True, timeout=10)
+                _tok = (_p.stdout or _p.stderr or "").strip().split()
+                runtimes[_name] = _tok[0] if _tok else "found"
+            except Exception:
+                runtimes[_name] = "found"
+    try:
+        from importlib.metadata import version as _dver
+        ejs = _dver("yt-dlp-ejs")
+    except Exception:
+        ejs = None
     return jsonify(
         ytdlp=ver,
         ffmpeg=bool(shutil.which("ffmpeg")),
         cookies_set=bool(COOKIES_FILE and os.path.exists(COOKIES_FILE)),
         cookies_file=COOKIES_FILE or "",
+        cookies_source=COOKIES_SOURCE,
+        node=runtimes["node"],
+        deno=runtimes["deno"],
+        ejs=ejs,
         download_dir=DOWNLOAD_DIR,
         size=_size,
     )
