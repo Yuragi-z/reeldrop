@@ -56,11 +56,23 @@ URL). Open it — phones get the app UI, computers get the website.
   device.
 - **Bandwidth**: 5 GB outbound per month on the free plan — roughly 30–50
   video downloads. Fine for a demo.
-- **YouTube bot checks**: if YouTube bot-checks the server's IP, the app
-  retries by itself for about a minute across seven player clients before
-  giving up. If it still fails (age-restricted videos, persistent blocks),
-  add a cookies.txt via the `COOKIES_FILE` environment variable in Render's
-  dashboard — that is the reliable fix for datacenter IPs.
+- **YouTube bot checks / Pinterest login walls**: datacenter IPs get
+  "Sign in to confirm you're not a bot" (YouTube) or bounced to
+  `/login` (Pinterest). The app retries by itself for about a minute
+  across seven player clients, but the reliable fix is a cookies.txt:
+  1. In your browser, log in to YouTube (and Pinterest), then export
+     cookies for those sites with an extension such as **Get cookies.txt
+     LOCALLY** (Netscape format). One file can hold both sites.
+  2. On Render: **Environment** → add `COOKIES_TXT` → paste the file's
+     contents → Save (Render restarts the service).
+  3. Locally: put `cookies.txt` next to app.py and set
+     `COOKIES_FILE=cookies.txt`.
+  Check **Settings** on the site: "JS runtime" must show a node/deno
+  version and "Status" must show `set (env)` — if JS runtime is missing,
+  the Dockerfile (Node install) did not deploy.
+- **Cookies are credentials**: never commit a cookies.txt to GitHub
+  (the .gitignore already blocks it) — anyone with the file can use
+  your logged-in sessions.
 - **Carousels/mixed posts**: Instagram carousels and Pinterest slides download
   every slide as its own file (videos and images in one run). The completion
   dialog offers "Save all files (ZIP)".

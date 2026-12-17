@@ -9,6 +9,7 @@ Needs: Python 3.9+, ffmpeg installed (for merging video+audio and MP3).
 Only download content you own, have permission to use, or that is
 licensed for reuse. Respect each platform's terms and creators' rights.
 """
+import http.cookiejar
 import json
 import os
 import re
@@ -74,6 +75,8 @@ def _write_cookies_txt(content):
     text = content.replace("\ufeff", "").strip()
     if "\n" not in text and "\\n" in text:
         text = text.replace("\\n", "\n").strip()
+    if "\t" not in text and "\\t" in text:
+        text = text.replace("\\t", "\t")
     if not text:
         return ""
     rows = []
@@ -112,6 +115,26 @@ if not COOKIES_FILE and os.environ.get("COOKIES_TXT", "").strip():
     except Exception as ex:
         print("COOKIES_TXT could not be used:", ex)
         COOKIES_SOURCE = "env-error"
+
+
+def _cookie_header(host):
+    """Netscape cookies.txt -> "name=value; name2=value2" for requests to
+    host, so the plain-urllib fetches (Pinterest JSON, page fallbacks) send
+    the logged-in session too. Empty string when no cookies are configured."""
+    if not (COOKIES_FILE and os.path.exists(COOKIES_FILE)):
+        return ""
+    try:
+        jar = http.cookiejar.MozillaCookieJar(COOKIES_FILE)
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        return ""
+    host = (host or "").lower()
+    out = []
+    for c in jar:
+        dom = (c.domain or "").lstrip(".").lower()
+        if dom and (host == dom or host.endswith("." + dom)):
+            out.append(f"{c.name}={c.value}")
+    return "; ".join(out)
 
 jobs = {}  # job_id -> dict(status, percent, filename, error, title)
 
@@ -367,23 +390,27 @@ def clean_err(e):
     if "rate-limit" in low or "rate limit" in low or "exceeded the rate" in low:
         return ("Instagram is rate-limiting anonymous downloads from this "
                 "server right now. Wait a few minutes and retry — public "
-                "reels do work. For reliable access add a cookies.txt "
-                "(COOKIES_FILE).")
+                "reels do work. For reliable access paste your cookies.txt "
+                "into the COOKIES_TXT env var.")
     # YouTube bot-check from a server IP
     if "sign in to confirm" in low or "not a bot" in low \
             or "page needs to be reloaded" in low:
         if "youtube" in low or "[youtube]" in low:
-            return ("YouTube is bot-checking this server. It already retried "
-                    "for about a minute — if it still fails, the video may be "
-                    "age-restricted or YouTube is blocking this server's IP. "
-                    "For reliable access add a YouTube cookies.txt "
-                    "(COOKIES_FILE env var).")
+            return ("YouTube is bot-checking this server's IP — it already "
+                    "retried for about a minute. Fix: export a cookies.txt "
+                    "from your logged-in browser and paste its contents into "
+                    "the COOKIES_TXT env var (steps in Settings).")
         return "This content requires login. Only public content can be downloaded."
+    # Pinterest demands a login from server IPs (redirect to /login)
+    if "pinterest" in low and ("/login" in low or "unsupported url" in low):
+        return ("Pinterest is demanding a login from this server's IP. "
+                "Paste your cookies.txt into the COOKIES_TXT env var "
+                "(steps in Settings) — that fixes it.")
     # Provide helpful messages for common errors
     if "empty media response" in msg or "No video formats found" in msg:
         if "instagram" in low:
             return ("Instagram requires login cookies to download. "
-                    "Export cookies from your browser and set COOKIES_FILE, "
+                    "Paste your cookies.txt into the COOKIES_TXT env var, "
                     "or try a public reel/video instead of a carousel.")
         elif "pinterest" in low:
             return ("This Pinterest pin has no video (it's an image pin). "
@@ -406,6 +433,9 @@ def fetch_image_fallback(url, out_dir):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
+    ch = _cookie_header(urllib.parse.urlparse(url).hostname or "")
+    if ch:
+        headers["Cookie"] = ch
     req = urllib.request.Request(url, headers=headers)
     resp = urllib.request.urlopen(req, timeout=30)
     html = resp.read().decode("utf-8", errors="ignore")
@@ -419,8 +449,8 @@ def fetch_image_fallback(url, out_dir):
         raise RuntimeError(
             "This Instagram post is a carousel with multiple slides, but only "
             "one image was reachable — Instagram is rate-limiting this "
-            "server. Wait a few minutes and retry, or set COOKIES_FILE with "
-            "your login cookies for reliable access.")
+            "server. Wait a few minutes and retry, or paste your login "
+            "cookies into the COOKIES_TXT env var for reliable access.")
     if "pinterest." in url and re.search(
             r'"carousel_slots"|"carousel_data"', html):
         raise RuntimeError(
@@ -509,12 +539,22 @@ def _pin_id_of(url):
         return m.group(1)
     # pin.it short link — the page contains the canonical pin URL
     if "pin.it" in url:
-        req = urllib.request.Request(url, headers={
+        hdrs = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"})
+                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+        # From a server IP pin.it may bounce to the login page — send the
+        # Pinterest session (carried across the redirect) when available.
+        ch = _cookie_header("pinterest.com")
+        if ch:
+            hdrs["Cookie"] = ch
+        req = urllib.request.Request(url, headers=hdrs)
         resp = urllib.request.urlopen(req, timeout=25)
         body = resp.read().decode("utf-8", errors="ignore")
-        for candidate in (resp.geturl(), body):
+        # The pin ID survives even a login redirect: it sits URL-encoded
+        # in ?next=%2Fpin%2F<id>... — check the raw and unquoted forms.
+        final = resp.geturl()
+        for candidate in (final, urllib.parse.unquote(final), body,
+                          urllib.parse.unquote(body)):
             m = re.search(r"/pin/(?:[\w-]+--)?(\d+)", candidate)
             if m:
                 return m.group(1)
@@ -528,14 +568,20 @@ def pinterest_pin_data(url):
         raise RuntimeError("Could not find the Pinterest pin ID.")
     query = urllib.parse.urlencode({"data": json.dumps({
         "options": {"field_set_key": "unauth_react_main_pin", "id": pin_id}})})
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "X-Pinterest-PWS-Handler": "www/[username].js",
+        "Accept": "application/json",
+    }
+    # Server IPs get login-walled by Pinterest — attach the session cookie
+    # (COOKIES_FILE / COOKIES_TXT) when configured.
+    ch = _cookie_header("pinterest.com")
+    if ch:
+        hdrs["Cookie"] = ch
     req = urllib.request.Request(
         f"https://www.pinterest.com/resource/PinResource/get/?{query}",
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "X-Pinterest-PWS-Handler": "www/[username].js",
-            "Accept": "application/json",
-        })
+        headers=hdrs)
     resp = urllib.request.urlopen(req, timeout=25)
     data = json.loads(resp.read().decode("utf-8", errors="ignore"))
     pin = (data.get("resource_response") or {}).get("data") or {}
@@ -663,10 +709,14 @@ def pinterest_direct_download(url, out_dir, mode, progress_cb=None):
                          "downloaded_bytes": done, "total_bytes": total_bytes})
 
     def fetch_to(url_, path):
-        req = urllib.request.Request(url_, headers={
+        hdrs = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                           "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Referer": "https://www.pinterest.com/"})
+            "Referer": "https://www.pinterest.com/"}
+        ch = _cookie_header(urllib.parse.urlparse(url_).hostname or "")
+        if ch:
+            hdrs["Cookie"] = ch
+        req = urllib.request.Request(url_, headers=hdrs)
         with urllib.request.urlopen(req, timeout=60) as resp, open(path, "wb") as f:
             shutil.copyfileobj(resp, f)
         if os.path.getsize(path) < 1024:
@@ -886,7 +936,10 @@ def info():
                     base["is_image"] = True
                     base["count"] = len(media["images"])
                     return jsonify(**base)
-                except Exception:
+                except Exception as pm_err:
+                    # Surface which Pinterest step failed for server logs —
+                    # the yt-dlp error alone hides login-wall causes.
+                    print("pinterest_media failed:", pm_err)
                     return jsonify(error=clean_err(extract_err)), 400
             # Instagram: any failure → try instaloader (works without cookies
             # for public posts), else return a clear, actionable message.
@@ -974,8 +1027,8 @@ def info():
             if platform_of(url) == "instagram":
                 return jsonify(error=(
                     "Instagram requires login to access this post. "
-                    "Export your browser cookies to a cookies.txt file "
-                    "and set the COOKIES_FILE environment variable."
+                    "Paste your cookies.txt contents into the "
+                    "COOKIES_TXT environment variable."
                 )), 400
             return jsonify(error="No downloadable content found. "
                                  "The content may be private or require login."), 400
@@ -2160,11 +2213,16 @@ background:var(--green);color:var(--ink)}
     <p>yt-dlp <b id="setYtdlp">…</b> · ffmpeg <span class="tag" id="setFfmpeg">…</span></p>
   </div>
   <div class="card setcard">
-    <h3>Instagram cookies</h3>
-    <p>Many private or login-walled reels need your browser cookies. Export a
-      <b>cookies.txt</b> file next to app.py, then start the app with
-      <b>COOKIES_FILE=cookies.txt</b>.</p>
+    <h3>Cookies (YouTube · Pinterest · Instagram)</h3>
+    <p>Server IPs get bot-checked by YouTube and login-walled by Pinterest.
+      Export a <b>cookies.txt</b> from your logged-in browser (Netscape
+      format), then either paste its contents into the <b>COOKIES_TXT</b>
+      environment variable (Render) or set <b>COOKIES_FILE=cookies.txt</b>
+      next to app.py (local). Exports from YouTube, Pinterest and Instagram
+      can be combined into one file.</p>
     <p>Status: <span class="tag" id="setCookies">…</span></p>
+    <p>JS runtime: <span class="tag" id="setNode">…</span> · challenge
+      solver ejs: <span class="tag" id="setEjs">…</span></p>
   </div>
   <div class="card setcard">
     <h3>Storage</h3>
@@ -2461,7 +2519,9 @@ async function loadSettings(){
   try{const s=await(await fetch('/api/settings')).json();
   $('setYtdlp').textContent=s.ytdlp;
   const f=$('setFfmpeg');f.textContent=s.ffmpeg?'installed':'missing';f.className='tag'+(s.ffmpeg?'':' off');
-  const c=$('setCookies');c.textContent=s.cookies_set?'set':'not set';c.className='tag'+(s.cookies_set?'':' off');
+  const c=$('setCookies');c.textContent=s.cookies_set?(s.cookies_source==='path'?'set (file)':'set (env)'):'not set';c.className='tag'+(s.cookies_set?'':' off');
+  const n=$('setNode');n.textContent=s.node?('node '+s.node):(s.deno?('deno '+s.deno):'missing');n.className='tag'+((s.node||s.deno)?'':' off');
+  const e=$('setEjs');e.textContent=s.ejs||'missing';e.className='tag'+(s.ejs?'':' off');
   $('setDir').textContent=s.download_dir;
   $('setSize').textContent=fmtMB(s.size)}
   catch(e){}}
